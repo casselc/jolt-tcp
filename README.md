@@ -33,9 +33,11 @@ the `teensyp.*` namespaces.
 the returned handle's `:port` reports the bound one. The accept loop, each
 connection's reader, and each connection's writer run on separate Jolt fibers.
 Socket operations park those fibers while waiting for readiness. Handler calls
-run on a bounded executor and are serial for each connection: accept, ordered
-reads, then close. A separate callback executor lets a handler wait for its own
-write completion without exhausting the handler workers.
+are serial for each connection: accept, ordered reads, then close. By default
+they run on a bounded executor. `:handler-dispatch :fiber` instead runs read
+handlers directly on reader fibers in a dedicated carrier pool; close handlers
+run in the same pool. A separate callback executor lets a handler wait for its
+own write completion without exhausting the handler workers.
 
 Important options:
 
@@ -44,7 +46,8 @@ Important options:
 | `:read-buffer-size` | 8192 | Maximum unconsumed read buffer, plus one byte to identify an overlong item |
 | `:write-buffer-size` | 32768 | Maximum bytes admitted to a connection's write queue |
 | `:write-queue-size` | 64 | Maximum queued write entries |
-| `:pool-size` | 4 | Handler executor workers |
+| `:pool-size` | 4 | Handler executor workers or dedicated fiber carriers |
+| `:handler-dispatch` | `:executor` | `:executor` or opt-in `:fiber`; the latter does not accept a supplied `:executor` |
 | `:callback-pool-size` | 2 | Write and control callback workers |
 | `:max-connections` | 1024 | Maximum active connections; excess accepts close immediately |
 | `:executor`, `:callback-executor` | created pools | Supplied executors are borrowed by default |
@@ -67,6 +70,12 @@ peer has sent nothing new. `peer-closed?` reports observed read EOF, while
 `peer-eof-notified?` means the current handler view has received terminal EOF.
 The peer may still be reading after half-close, so the handler decides when to
 close after replying.
+
+`dispatch-handler!` schedules sibling handler work on the same dispatcher as
+connection handlers. Streaming adapters use it to consume a request body while
+the reader continues filling its bounded channel. In `:fiber` mode the sibling
+is a fiber in the dedicated handler pool; in the default mode it is an executor
+task. The caller must account for completion and errors of the scheduled work.
 
 `socket-info` exposes numeric local and remote endpoint maps. The former raw
 `:fd` diagnostic is `nil` because Jolt's owned `Socket` does not publish its

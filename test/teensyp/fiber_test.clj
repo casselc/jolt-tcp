@@ -1,6 +1,7 @@
 (ns teensyp.fiber-test
   "Public-contract tests for Jolt's fiber-backed TCP transport."
   (:require [clojure.test :refer [deftest is run-tests]]
+            [jolt.fibers :as fib]
             [teensyp.buffer :as buf]
             [teensyp.client :as client]
             [teensyp.server :as tcp]
@@ -81,6 +82,57 @@
       (finally
         (client/close! conn)
         (tcp/stop-server server)))))
+
+(deftest opt-in-fiber-handler-dispatch
+  (let [seen (atom [])
+        closed (promise)
+        record! (fn [kind]
+                  (swap! seen conj [kind (fib/current-fiber)
+                                    (fib/pool-of (fib/current-fiber))]))
+        server (tcp/run-server
+                 :port 0 :handler-dispatch :fiber :pool-size 2
+                 :handler (fn
+                            ([socket] (record! :accept) nil)
+                            ([state socket b]
+                             (record! :read)
+                             (when (pos? (buf/remaining b))
+                               (tcp/write socket (buf/wrap
+                                                   (buf/get-bytes! b (buf/remaining b)))))
+                             (when (tcp/peer-eof-notified? socket)
+                               (tcp/close socket))
+                             state)
+                            ([_state _exception]
+                             (record! :close)
+                             (deliver closed true))))
+        conn (client/connect "127.0.0.1" (:port server))]
+    (try
+      (client/send-all! conn (utf8 "fiber") {:timeout-ms 2000})
+      (is (= "fiber" (text (client/receive-at-most! conn 5
+                                                     {:timeout-ms 2000}))))
+      (client/shutdown-write! conn)
+      (is (nil? (client/receive-at-most! conn 1 {:timeout-ms 2000})))
+      (is (true? (wait! closed)))
+      (is (= :accept (ffirst @seen)))
+      (is (= :close (first (last @seen))))
+      (is (some #(= :read (first %)) @seen))
+      (is (every? (fn [[_ fiber pool]]
+                    (and (fib/fiber? fiber)
+                         (identical? pool (get-in server [:srv :handler-pool]))))
+                  @seen))
+      (finally
+        (client/close! conn)
+        (tcp/stop-server server)))))
+
+(deftest fiber-dispatch-rejects-supplied-executor
+  (let [error (try
+                (tcp/run-server :port 0 :handler-dispatch :fiber
+                                :executor (Object.)
+                                :handler (fn ([_socket] nil)
+                                             ([state _socket _buffer] state)
+                                             ([_state _exception] nil)))
+                nil
+                (catch :default e e))]
+    (is (= ::tcp/fiber-dispatch-with-executor (:err (ex-data error))))))
 
 (deftest write-uses-the-buffer-slice
   (let [payload (doto (buf/wrap (utf8 "xxsliceYY"))
