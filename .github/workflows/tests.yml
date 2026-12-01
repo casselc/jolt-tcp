@@ -13,12 +13,15 @@ jobs:
         include:
           - name: Linux x86_64
             runner: ubuntu-24.04
+            sha256: 947c850f1b8ba3a6b15da8f9584f411729107f30c190738193897289d22bca21
           - name: macOS arm64
             runner: macos-14
+            sha256: 97cc4227b6fe2b61a6f6fb0bb3e39d75baf0d2473f411ead00d87d9244cd09e5
     env:
       JOLT_CACHE_DIR: ${{ github.workspace }}/.jolt-cache-0832
       JOLT_GITLIBS_DIR: ${{ github.workspace }}/.jolt-gitlibs
       JOLT_HEGEL_REQUIRED: '1'
+      JOLT_RELEASE_SHA256: ${{ matrix.sha256 }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,7 +31,8 @@ jobs:
           set -euo pipefail
           install_dir="$RUNNER_TEMP/jolt-bin"
           curl -fsSL https://raw.githubusercontent.com/jolt-lang/jolt/v0.8.32/install \
-            | bash -s -- --dir "$install_dir" --version 0.8.32
+            | bash -s -- --dir "$install_dir" --version 0.8.32 \
+                --checksum "$JOLT_RELEASE_SHA256"
           echo "$install_dir" >> "$GITHUB_PATH"
           "$install_dir/jolt" --version | grep -Fx 'jolt v0.8.32'
 
