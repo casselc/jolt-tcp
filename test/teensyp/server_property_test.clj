@@ -232,14 +232,15 @@
 ;; never fills the read buffer, so compact-by!, the FULL flag and
 ;; handle-pending-read are effectively untested. At 64 bytes every case of more
 ;; than 64 bytes drives that path repeatedly.
-(defn- prop-echo-conservation []
-  (with-server {:handler echo-handler :read-buffer-size 64}
+(defn- prop-echo-conservation [dispatch]
+  (with-server {:handler echo-handler :read-buffer-size 64
+                :handler-dispatch dispatch}
     (fn [port]
       (guarded
-       "echo conserves bytes under arbitrary chunking (read-buffer-size 64)"
+       (str "echo conserves bytes under arbitrary chunking (" dispatch ")")
        (fn []
          (h/run-test!
-          (property-run-opts (assoc run-opts :name "server/echo-chunking"))
+          (property-run-opts (assoc run-opts :name (str "server/echo-chunking-" (name dispatch))))
           (fn [_]
             (g/let [payload (g/vector {:min-size 1 :max-size 2048} (g/octet))
                     chunks (g/chunkings payload)]
@@ -419,13 +420,15 @@
   (println "\n-- teensyp.server generative properties (jolt-hegel) --")
   (case (nonblank-env "TEENSYP_HEGEL_ONLY")
     nil (do
-          (prop-echo-conservation)
+          (prop-echo-conservation :executor)
+          (prop-echo-conservation :fiber)
           (prop-line-framing-invariance)
           (prop-write-callback-ordering)
           (prop-pause-resume-conserves)
           (prop-large-single-write)
           (prop-stream-line-framing))
-    "echo-chunking" (prop-echo-conservation)
+    "echo-chunking" (prop-echo-conservation :executor)
+    "echo-chunking-fiber" (prop-echo-conservation :fiber)
     "line-framing" (prop-line-framing-invariance)
     "write-ordering" (prop-write-callback-ordering)
     "pause-resume" (prop-pause-resume-conserves)

@@ -244,15 +244,39 @@
           (deliver (:signal old) true))
         (recur)))))
 
+(defn dispatch-handler!
+  "Schedule handler work independently of the connection's read callback.
+  It uses the server's handler executor or dedicated fiber pool, so streaming
+  handlers can consume request-body chunks while the reader keeps filling the
+  bounded body channel. Returns the executor result or fiber handle."
+  [socket f]
+  (let [srv (:srv socket)]
+    (when-not srv
+      (throw (ex-info "Socket has no handler dispatcher"
+                      {:err ::no-handler-dispatcher})))
+    (if-let [pool (:handler-pool srv)]
+      (fib/spawn f {:pool pool})
+      (execute! (:executor srv) f))))
+
 (defn- fiber-handle! [ctx f]
-  (let [result (promise)]
-    (try
-      (execute! (get-in ctx [:srv :executor])
-                (fn [] (try (deliver result {:value (f)})
-                            (catch :default e (deliver result {:error e})))))
-      (catch :default e (deliver result {:error e})))
-    (let [{:keys [value error]} @result]
-      (if error (throw error) value))))
+  (let [srv (:srv ctx)
+        pool (:handler-pool srv)]
+    ;; Reader fibers already run on this isolated pool in :fiber mode. Handle
+    ;; their calls in place, avoiding an executor task and a promise per read.
+    ;; The close callback comes from the writer fiber and still crosses into
+    ;; the handler pool so blocking user code cannot pin socket carriers.
+    (if (and pool
+             (when-let [current (fib/current-fiber)]
+               (identical? (fib/pool-of current) pool)))
+      (f)
+      (let [result (promise)
+            run #(try (deliver result {:value (f)})
+                      (catch :default e (deliver result {:error e})))]
+        (try
+          (dispatch-handler! ctx run)
+          (catch :default e (deliver result {:error e})))
+        (let [{:keys [value error]} @result]
+          (if error (throw error) value))))))
 
 (defn- fiber-concat [^bytes left ^bytes right n]
   (let [l (alength left)
@@ -399,7 +423,9 @@
               (atom nil) (atom {:retired? false :callbacks []})
               (promise) (promise))]
     (swap! (:conns srv) assoc ctx ctx)
-    (fib/spawn #(fiber-read-loop! ctx))
+    (if-let [pool (:handler-pool srv)]
+      (fib/spawn #(fiber-read-loop! ctx) {:pool pool})
+      (fib/spawn #(fiber-read-loop! ctx)))
     (fib/spawn #(fiber-write-loop! ctx))
     ctx))
 
@@ -450,6 +476,8 @@
             (shutdown-and-await! (:executor srv)))
           (when (:shutdown-callback-executor? srv)
             (shutdown-and-await! (:callback-executor srv)))
+          (when-let [pool (:handler-pool srv)]
+            (fib/shutdown! pool))
           (catch :default e
             (report-error srv e))
           (finally (deliver (:stopped srv) true))))))
@@ -470,10 +498,12 @@
 (defn- run-fiber-server [opts]
   (let [{:keys [port handler read-buffer-size write-buffer-size write-queue-size
                 reuse-address? recv-buffer-size executor pool-size max-connections
+                handler-dispatch
                 callback-executor callback-pool-size shutdown-executor?
                 shutdown-callback-executor? stop-timeout-ms error-logger]
          :or {read-buffer-size 8192 write-buffer-size 32768 write-queue-size 64
               pool-size 4 callback-pool-size 2 max-connections 1024
+              handler-dispatch :executor
               stop-timeout-ms 5000 error-logger default-error-logger}} opts]
     (assert (int? port) ":port is required and must be an int")
     (assert (fn? handler) ":handler is required")
@@ -483,14 +513,26 @@
             ":write-buffer-size must be positive")
     (assert (and (int? max-connections) (pos? max-connections))
             ":max-connections must be positive")
+    (assert (and (int? pool-size) (pos? pool-size))
+            ":pool-size must be positive")
+    (when-not (#{:executor :fiber} handler-dispatch)
+      (throw (ex-info "Unknown handler dispatch mode"
+                      {:err ::invalid-handler-dispatch
+                       :handler-dispatch handler-dispatch})))
+    (when (and (= :fiber handler-dispatch) executor)
+      (throw (ex-info ":executor cannot be supplied with :handler-dispatch :fiber"
+                      {:err ::fiber-dispatch-with-executor})))
     (let [listener (ServerSocket.)
-          owns-ex? (nil? executor)
+          owns-ex? (and (= :executor handler-dispatch) (nil? executor))
           owns-cb? (nil? callback-executor)
-          ex (or executor (Executors/newFixedThreadPool (int pool-size)))
+          ex (when (= :executor handler-dispatch)
+               (or executor (Executors/newFixedThreadPool (int pool-size))))
+          handler-pool (when (= :fiber handler-dispatch)
+                         (fib/pool {:name :teensyp-handler :size pool-size}))
           cb-ex (or callback-executor
                     (Executors/newFixedThreadPool (int callback-pool-size)))]
       (try
-        (when (identical? ex cb-ex)
+        (when (and ex (identical? ex cb-ex))
           (throw (ex-info ":executor and :callback-executor must be different pools"
                           {:err ::shared-handler-callback-executor})))
         (.setReuseAddress listener (boolean reuse-address?))
@@ -502,8 +544,9 @@
                    :max-connections max-connections
                    :conns (atom {}) :running? (atom true)
                    :accept-done (promise) :stopped (promise)
-                   :executor ex :callback-executor cb-ex
-                   :shutdown-executor? (or owns-ex? shutdown-executor?)
+                   :executor ex :handler-pool handler-pool
+                   :callback-executor cb-ex
+                   :shutdown-executor? (and ex (or owns-ex? shutdown-executor?))
                    :shutdown-callback-executor? (or owns-cb? shutdown-callback-executor?)
                    :callback-tasks (task-tracker)
                    :stop-timeout-ms (long stop-timeout-ms)
@@ -520,6 +563,7 @@
         (catch :default e
           (try (.close listener) (catch :default _ nil))
           (when owns-ex? (.shutdown ex))
+          (when handler-pool (fib/shutdown! handler-pool))
           (when owns-cb? (.shutdown cb-ex))
           (throw e))))))
 
