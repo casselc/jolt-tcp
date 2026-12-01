@@ -148,6 +148,16 @@
           (h/fprn :minimal-region (dissoc region :arr) :needle needle)
           (is (= expected (buf/index-of b (unchecked-byte needle)))))))
 
+(deftest index-of-signed-byte-boundaries
+  (let [b (buf/wrap (byte-array [(byte 0) (byte -1) (byte 10)]))]
+    (is (= 1 (buf/index-of b -1)))
+    (is (= 1 (buf/index-of b 255)))
+    (is (= 0 (buf/index-of b 256)))
+    (is (= 2 (buf/index-of b 10)))
+    (buf/set-position! b 2)
+    (is (= -1 (buf/index-of b 255)))
+    (is (= 2 (buf/index-of b 10)))))
+
 ;; --- 7. index-of-array agrees with a naive scan ----------------------------
 ;; Expected to fail before the fix: the loop bound stops one index short, so a
 ;; needle sitting in the last needle-length bytes is never tested.

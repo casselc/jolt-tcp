@@ -105,10 +105,11 @@
 (defn index-of
   "First index of byte `needle` at/after position, else -1."
   ^long [b needle]
-  (let [^bytes arr (:arr b) lim (long @(:limit b)) needle (ub needle)]
+  (let [^bytes arr (:arr b) lim (long @(:limit b))
+        needle (unchecked-byte (long needle))]
     (loop [i (long @(:position b))]
       (if (< i lim)
-        (if (= needle (ub (aget arr i))) i (recur (inc i)))
+        (if (= needle (aget arr i)) i (recur (inc i)))
         -1))))
 
 (defn- matches-tail? [b ^long index ^bytes needle]
