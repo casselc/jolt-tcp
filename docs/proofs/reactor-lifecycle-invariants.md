@@ -1,5 +1,10 @@
 # Bounded reactor lifecycle invariants
 
+**Historical evidence.** This proof record describes the former `jolt.net`
+reactor and does not establish properties of the Jolt 0.8.32 fiber transport.
+The current transport's implementation-independent close/write/stop model is
+in [`../../model/transport-lifecycle.qnt`](../../model/transport-lifecycle.qnt).
+
 Checked on 2026-07-24 with Chiasmus/Z3 against the migrated `jolt.net`
 implementation and its executable TCP witnesses.
 

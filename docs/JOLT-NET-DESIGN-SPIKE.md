@@ -1,5 +1,8 @@
 # `jolt.net` design spike
 
+**Historical design record.** Jolt 0.8.32 now supplies fiber-aware sockets and
+the current `jolt-tcp` port does not depend on this proposed substrate.
+
 Status: design spike, not an API commitment
 Evidence baseline (revalidated 2026-07-23):
 

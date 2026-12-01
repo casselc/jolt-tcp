@@ -1,17 +1,14 @@
 (ns teensyp.stream
-  "A jolt-native blocking-connection adapter over a teensyp.server handler — the
-  counterpart to JVM teensyp.stream. jolt cannot subclass java.io.InputStream/
-  OutputStream (its `proxy` is just `reify`, and its io coercions reject reified
-  streams), so instead of Input/OutputStream this exposes a `conn` object with
-  blocking byte-array and line operations, backed by a core.async channel that
-  the read handler feeds.
+  "A blocking-connection adapter over a teensyp.server handler. Its `conn`
+  protocol remains available for callers using the original Teensyp shape,
+  although current Jolt also supports proxy-backed java.io streams.
 
-  Backpressure: the read handler pushes each chunk with a blocking >!!. While it
-  is parked on a full channel the socket stays WORKING, so the reactor stops
-  reading and TCP flow-controls the sender — no explicit pause/resume needed.
-  (One worker-pool thread is held per slow consumer; size :pool-size on the
-  server accordingly, or raise :buffer-size here.)"
+  Backpressure: the read handler pushes chunks through a bounded core.async
+  channel. A full channel parks its handler worker and stops that connection's
+  reader fiber until the consumer takes a chunk. The consumer itself runs on a
+  Jolt fiber, so its channel and write-completion waits do not pin an OS thread."
   (:require [clojure.core.async :as a]
+            [jolt.fibers :as fib]
             [teensyp.server :as tcp]
             [teensyp.buffer :as buf]))
 
@@ -67,7 +64,7 @@
               (String. lo charset))))))))
 
 (defn stream-handler
-  "Produce a teensyp.server handler that runs `(f conn)` on its own thread, where
+  "Produce a teensyp.server handler that runs `(f conn)` on its own fiber, where
   `conn` supports conn-recv / conn-read-line / conn-send / conn-close. `f`'s
   return value is ignored; the socket is closed when `f` returns.
 
@@ -85,9 +82,11 @@
         ;; the worker thread is gone for good. :pool-size of those and the
         ;; server stops serving every connection, permanently. close! releases
         ;; parked puts (they return false), so the worker always gets out.
-        (future (try (f conn)
-                     (catch :default _ nil)
-                     (finally (a/close! in) (tcp/close sock))))
+        (fib/spawn
+          (fn []
+            (try (f conn)
+                 (catch :default _ nil)
+                 (finally (a/close! in) (tcp/close sock)))))
         {:in in}))
      ([state sock b]
       (let [n (buf/remaining b)]

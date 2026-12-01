@@ -1,12 +1,8 @@
 ;; jolt-tcp — a teensyp-compatible TCP server for jolt (Clojure on Chez Scheme).
-;; No JVM, no NIO: a single jolt.net readiness reactor plus bounded handler and
-;; callback executors. Mirrors the teensyp.* namespaces so teensyp handlers run
-;; unmodified. Run tests with Jolt v0.7.27 or newer.
+;; Jolt's fiber-aware sockets carry transport readiness. Mirrors teensyp.*
+;; namespaces so teensyp handlers run unmodified. Requires Jolt v0.8.32+.
 {:paths ["src"]
-
- :deps {io.github.casselc/jolt-net
-        {:git/url "https://github.com/casselc/jolt-net.git"
-         :git/sha "10542fcac421ec1466b6db55fe702483f9c0c97e"}}
+ :jolt/min-version "0.8.32"
 
  ;; jolt-hegel is test-time only (property/stateful generation via libhegel), so
  ;; it lives in :extra-deps rather than :deps. Because the dep is alias-scoped,
@@ -14,23 +10,7 @@
  :aliases {:test {:extra-paths ["test"]
                   :extra-deps {io.github.chucklehead-dev/jolt-hegel
                                {:git/url "https://github.com/chucklehead-dev/jolt-hegel.git"
-                                :git/sha "53631c81cd927175935037699ddf687d98a44d24"}}
-                  :main-opts ["-m" "teensyp.server-test"]}
-           ;; Checked-in mains keep each native source-mode claim explicit.
-           :windows-portable-test
-           {:extra-paths ["test"]
-            :main-opts ["-m" "teensyp.windows-portable-test"]}
-           :windows-buffer-property-test
-           {:extra-paths ["test"]
-            :extra-deps {io.github.chucklehead-dev/jolt-hegel
-                         {:git/url "https://github.com/chucklehead-dev/jolt-hegel.git"
-                          :git/sha "53631c81cd927175935037699ddf687d98a44d24"}}
-            :main-opts ["-m" "teensyp.windows-buffer-property-test"]}
-           :windows-arm64-preview
-           {:extra-paths ["test"]
-            :extra-deps {io.github.chucklehead-dev/jolt-hegel
-                         {:git/url "https://github.com/chucklehead-dev/jolt-hegel.git"
-                          :git/sha "53631c81cd927175935037699ddf687d98a44d24"}}
-            :main-opts ["-m" "teensyp.windows-arm64-preview"]}}
+                                :git/sha "14cc9e6a0497ddced375a1135d7685111462375f"}}
+                  :main-opts ["-m" "teensyp.fiber-test"]}}
 
  :tasks {test "jolt -M:test"}}

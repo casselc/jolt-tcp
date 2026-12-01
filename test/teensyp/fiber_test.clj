@@ -1,0 +1,259 @@
+(ns teensyp.fiber-test
+  "Public-contract tests for Jolt's fiber-backed TCP transport."
+  (:require [clojure.test :refer [deftest is run-tests]]
+            [teensyp.buffer :as buf]
+            [teensyp.client :as client]
+            [teensyp.server :as tcp]
+            [teensyp.buffer-property-test]
+            [teensyp.server-property-test])
+  (:import (java.net Socket)))
+
+(defn- utf8 [s] (.getBytes ^String s "UTF-8"))
+(defn- text [b] (when b (String. ^bytes b "UTF-8")))
+(defn- wait! [p]
+  (let [v (deref p 3000 ::timeout)]
+    (when (= ::timeout v)
+      (throw (ex-info "TCP contract wait timed out" {})))
+    v))
+
+(defn- echo-handler
+  ([_socket] nil)
+  ([state socket b]
+   (when (pos? (buf/remaining b))
+     (tcp/write socket (buf/wrap (buf/get-bytes! b (buf/remaining b)))))
+   (when (tcp/peer-eof-notified? socket)
+     (tcp/close socket))
+   state)
+  ([_state _exception] nil))
+
+(deftest echo-half-close-and-endpoints
+  (let [server (tcp/run-server :port 0 :handler echo-handler)
+        conn (client/connect "127.0.0.1" (:port server)
+                             {:connect-timeout-ms 2000})]
+    (try
+      (is (= :fiber (:engine server)))
+      (is (= (:port server)
+             (get-in (client/connection-info conn) [:remote-address :port])))
+      (is (not (contains? (client/connection-info conn) :fd)))
+      (client/send-all! conn (utf8 "ping") {:timeout-ms 2000})
+      (is (= "ping" (text (client/receive-at-most! conn 4 {:timeout-ms 2000}))))
+      (is (true? (client/shutdown-write! conn)))
+      (is (false? (client/shutdown-write! conn)))
+      (is (nil? (client/receive-at-most! conn 1 {:timeout-ms 2000})))
+      (is (true? (:read-eof? (client/connection-info conn))))
+      (finally
+        (client/close! conn)
+        (tcp/stop-server server)))))
+
+(deftest write-completion-and-close-callbacks
+  (let [written (promise)
+        closed (promise)
+        close-count (atom 0)
+        server (tcp/run-server
+                 :port 0
+                 :handler
+                 (fn
+                   ([socket]
+                    (let [outcome (tcp/write-completion socket (buf/wrap (utf8 "one")))]
+                      (tcp/write socket (buf/wrap (utf8 "two"))
+                                 #(deliver written true))
+                      (tcp/close socket #(swap! close-count inc))
+                      (tcp/close socket #(do (swap! close-count inc)
+                                             (deliver closed true)))
+                      outcome))
+                   ([state _socket _buffer] state)
+                   ([state _exception]
+                    (is (= :written (:status (wait! state)))))))
+        conn (client/connect "127.0.0.1" (:port server))]
+    (try
+      (is (= "onetwo"
+             (loop [acc ""]
+               (if-let [chunk (client/receive-at-most! conn 6
+                                                        {:timeout-ms 2000})]
+                 (recur (str acc (text chunk)))
+                 acc))))
+      (is (true? (wait! written)))
+      (is (true? (wait! closed)))
+      (is (= 2 @close-count))
+      (finally
+        (client/close! conn)
+        (tcp/stop-server server)))))
+
+(deftest client-deadlines-and-idempotent-close
+  (let [server (tcp/run-server :port 0 :handler echo-handler)
+        conn (client/connect "127.0.0.1" (:port server))]
+    (try
+      (doseq [[op f] [[:send #(client/send-all! conn (utf8 "x")
+                                             {:deadline-nanos 0})]
+                      [:receive #(client/receive-at-most! conn 1
+                                                          {:deadline-nanos 0})]]]
+        (let [e (try (f) nil (catch :default e e))]
+          (is (= :teensyp.client/timed-out (:err (ex-data e))))
+          (is (= op (:teensyp.client/op (ex-data e))))))
+      (is (true? (client/close! conn)))
+      (is (false? (client/close! conn)))
+      (finally
+        (client/close! conn)
+        (tcp/stop-server server)))))
+
+(deftest stop-retires-open-connections
+  (let [accepted (promise)
+        closed (promise)
+        server (tcp/run-server
+                 :port 0
+                 :handler (fn ([_socket] (deliver accepted true) nil)
+                              ([state _socket _buffer] state)
+                              ([_state _exception] (deliver closed true))))
+        conn (client/connect "127.0.0.1" (:port server))]
+    (try
+      (is (true? (wait! accepted)))
+      (tcp/stop-server server)
+      (is (true? (wait! closed)))
+      (is (empty? @(get-in server [:srv :conns])))
+      (is (true? (realized? (:stopped server))))
+      (tcp/stop-server server)
+      (finally (client/close! conn)))))
+
+(deftest queue-admission-rejection-preserves-server
+  (let [byte-error (promise)
+        server (tcp/run-server
+                 :port 0 :write-buffer-size 2
+                 :handler
+                 (fn
+                   ([socket]
+                    (deliver byte-error
+                             (try (tcp/write socket (buf/wrap (utf8 "too")))
+                                  nil
+                                  (catch :default e e)))
+                    (tcp/write socket (buf/wrap (utf8 "ok")))
+                    (tcp/close socket)
+                    nil)
+                   ([state _socket _buffer] state)
+                   ([_state _exception] nil)))
+        conn (client/connect "127.0.0.1" (:port server))]
+    (try
+      (is (= :teensyp.server/write-queue-over-capacity
+             (:err (ex-data (wait! byte-error)))))
+      (is (= "ok" (text (client/receive-at-most! conn 2 {:timeout-ms 2000}))))
+      (is (nil? (client/receive-at-most! conn 1 {:timeout-ms 2000})))
+      (finally (client/close! conn) (tcp/stop-server server))))
+  (let [entry-error (promise)
+        server (tcp/run-server
+                 :port 0 :write-queue-size 0
+                 :handler
+                 (fn
+                   ([socket]
+                    (deliver entry-error
+                             (try (tcp/write socket (buf/wrap (utf8 "x")))
+                                  nil
+                                  (catch :default e e)))
+                    (tcp/close socket)
+                    nil)
+                   ([state _socket _buffer] state)
+                   ([_state _exception] nil)))
+        conn (client/connect "127.0.0.1" (:port server))]
+    (try
+      (is (= :teensyp.server/write-queue-full
+             (:err (ex-data (wait! entry-error)))))
+      (is (nil? (client/receive-at-most! conn 1 {:timeout-ms 2000})))
+      (finally (client/close! conn) (tcp/stop-server server)))))
+
+(deftest native-reset-settles-accepted-writes
+  (let [accepted (promise)
+        go (promise)
+        outcomes (promise)
+        server (tcp/run-server
+                 :port 0
+                 :write-buffer-size (* 8 1024 1024)
+                 :error-logger (fn [_] nil)
+                 :handler
+                 (fn
+                   ([socket]
+                    (deliver accepted true)
+                    (wait! go)
+                    (let [payload (byte-array (* 2 1024 1024))
+                          a (tcp/write-completion socket (buf/wrap payload))
+                          b (tcp/write-completion socket (buf/wrap payload))]
+                      (deliver outcomes [a b])
+                      (tcp/close socket))
+                    nil)
+                   ([state _socket _buffer] state)
+                   ([_state _exception] nil)))
+        raw (Socket. "127.0.0.1" (:port server))]
+    (try
+      (is (true? (wait! accepted)))
+      (.setSoLinger raw true 0)
+      (.close raw)
+      (deliver go true)
+      (let [settled (mapv wait! (wait! outcomes))]
+        (is (= 2 (count settled)))
+        (is (every? #{:written :failed} (map :status settled)))
+        (is (some #{:failed} (map :status settled))))
+      (finally
+        (try (.close raw) (catch :default _ nil))
+        (deliver go true)
+        (tcp/stop-server server)))))
+
+(deftest stop-waits-for-borrowed-callbacks
+  (let [hold (promise)
+        callback-started (promise)
+        callback-finished (promise)
+        cb-ex (java.util.concurrent.Executors/newFixedThreadPool 1)
+        server (tcp/run-server
+                 :port 0 :stop-timeout-ms 100 :callback-executor cb-ex
+                 :handler
+                 (fn
+                   ([socket]
+                    (tcp/write socket (buf/wrap (utf8 "x"))
+                               #(do (deliver callback-started true)
+                                    @hold
+                                    (deliver callback-finished true)))
+                    (tcp/close socket)
+                    nil)
+                   ([state _socket _buffer] state)
+                   ([_state _exception] nil)))
+        conn (client/connect "127.0.0.1" (:port server))]
+    (try
+      (is (= "x" (text (client/receive-at-most! conn 1 {:timeout-ms 2000}))))
+      (is (true? (wait! callback-started)))
+      (let [e (try (tcp/stop-server server) nil (catch :default e e))]
+        (is (= :teensyp.server/stop-timeout (:err (ex-data e)))))
+      (is (false? (realized? callback-finished)))
+      (deliver hold true)
+      (tcp/stop-server server)
+      (is (true? (wait! callback-finished)))
+      (is (false? (.isShutdown cb-ex)))
+      (finally
+        (deliver hold true)
+        (client/close! conn)
+        (tcp/stop-server server)
+        (.shutdown cb-ex)))))
+
+(deftest connection-cap-rejects-excess
+  (let [server (tcp/run-server :port 0 :handler echo-handler
+                               :max-connections 1)
+        first (client/connect "127.0.0.1" (:port server))]
+    (try
+      (loop [n 0]
+        (when (and (< n 100)
+                   (empty? @(get-in server [:srv :conns])))
+          (Thread/sleep 10)
+          (recur (inc n))))
+      (is (= 1 (count @(get-in server [:srv :conns]))))
+      (let [second (client/connect "127.0.0.1" (:port server))]
+        (try
+          (is (nil? (client/receive-at-most! second 1 {:timeout-ms 2000})))
+          (is (= 1 (count @(get-in server [:srv :conns]))))
+          (finally (client/close! second))))
+      (client/send-all! first (utf8 "a") {:timeout-ms 2000})
+      (is (= "a" (text (client/receive-at-most! first 1 {:timeout-ms 2000}))))
+      (finally (client/close! first) (tcp/stop-server server)))))
+
+(defn -main [& _]
+  (let [a (run-tests 'teensyp.fiber-test
+                     'teensyp.buffer-property-test)
+        p (teensyp.server-property-test/run-properties!)
+        failed (+ (:fail a) (:error a) p)]
+    (println "TCP suite:" (:test a) "tests," (:pass a) "assertions passed,"
+             failed "failures")
+    (System/exit (if (zero? failed) 0 1))))

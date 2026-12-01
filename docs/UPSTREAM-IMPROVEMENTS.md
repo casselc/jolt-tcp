@@ -1,5 +1,9 @@
 # Upstream improvements for jolt-tcp
 
+**Historical planning record.** The active port targets Jolt 0.8.32 and uses
+its fiber-aware sockets. The v0.4–0.7 gaps and `jolt.net` migration path below
+describe the earlier reactor implementation, not current prerequisites.
+
 This document records changes to Jolt, `jolt.ffi`, and the Jolt runtime that
 would make jolt-tcp safer, smaller, or faster. It is a local planning document,
 not an upstream issue tracker.

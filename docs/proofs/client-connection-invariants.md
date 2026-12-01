@@ -1,5 +1,9 @@
 # Bounded outbound-client invariants
 
+**Historical evidence.** These claims concern the former `jolt.net` client.
+The Jolt 0.8.32 `Socket` client needs its current loopback and generated
+contract tests; the old poller ownership argument does not transfer to it.
+
 Checked on 2026-07-24 with Chiasmus/Z3 and the cache-off Jolt runtime suite.
 
 These models cover at most three resolver candidates. They prove properties of

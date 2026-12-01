@@ -1,19 +1,9 @@
 (ns teensyp.client
-  "Blocking outbound TCP connections built exclusively on `jolt.net`.
+  "Opaque blocking outbound TCP connections over Jolt fiber-aware sockets.
 
-  `connect` resolves once, then advances resolver candidates under one absolute
-  monotonic deadline.  Every failed candidate is closed before the next begins.
-  A successful connection owns two persistent pollers, one per direction, so
-  blocking reads and writes can proceed concurrently without allocating a
-  poller per operation.
-
-  Operations in the same direction are FIFO-serialized by an owner-independent
-  gate.  One reader and one writer may run concurrently.  `close!` may run from
-  any thread; it closes both pollers to wake blocked operations and then closes
-  the socket.  The returned connection is an opaque capability map: public
-  inspection exposes endpoints and lifecycle state, never jolt.net sockets or
-  native descriptors."
-  (:require [jolt.net :as net]))
+  Same-direction operations are FIFO-serialized; one read and one write may
+  proceed concurrently. Deadlines include gate queue time."
+  (:import (java.net Socket InetAddress InetSocketAddress SocketTimeoutException)))
 
 (def ^:const default-connect-timeout-ms 30000)
 
@@ -66,11 +56,6 @@
             :teensyp.client/op op
             :teensyp.client/kind :timed-out
             :teensyp.client/deadline-nanos deadline}))
-
-(defn- portable-endpoint [ep]
-  {:host (:jolt.net/host ep)
-   :port (:jolt.net/port ep)
-   :family (:jolt.net/family ep)})
 
 (defn- check-slice! [op bytes off len]
   (when-not (bytes? bytes)
@@ -133,10 +118,9 @@
 
       :else nil)))
 
-;; A promise queue rather than ReentrantLock is intentional. Jolt logical tasks
-;; may share host-thread identity, so a thread-owned reentrant lock is not a
-;; reliable ownership boundary between them. The gate is FIFO and blocks
-;; contenders without spinning while an I/O operation is parked in poll(2).
+;; A promise queue gives a FIFO order that a ReentrantLock does not promise.
+;; Contenders park without spinning while another read or write waits on Jolt's
+;; socket readiness.
 ;;
 ;; A timed-out ticket is marked cancelled and left in the persistent queue until
 ;; the current owner releases. Release skips cancelled tickets atomically. This
@@ -217,257 +201,6 @@
          (f))
        (finally (release-gate! gate))))))
 
-(defn- real-connector-ops []
-  {:now monotonic-now
-   :resolve net/resolve
-   :open-poller net/open-poller
-   :try-connect net/try-connect
-   :register net/register!
-   :remove net/remove-registration!
-   :await net/await-ready
-   :finish net/finish-connect!
-   :close net/close!})
-
-(defn- safe-call! [f & args]
-  (try
-    (apply f args)
-    (catch :default _ nil)))
-
-(defn- retire-attempt!
-  [ops poller token socket]
-  ;; Removal first makes ownership transfer explicit. Socket close is still
-  ;; sufficient if the token has already become stale or the poller is closing.
-  (when token
-    (safe-call! (:remove ops) poller token))
-  (when socket
-    (safe-call! (:close ops) socket))
-  nil)
-
-(defn- candidate-connect-error?
-  "Only `finish-connect!` connect failures justify advancing after readiness.
-  Poller/lifecycle errors describe connector infrastructure and fail fast."
-  [exception]
-  (= :connect (:jolt.net/op (ex-data exception))))
-
-(defn- dial-candidates!
-  "Deterministic connector state machine. `ops` is injectable so deadline,
-  candidate advancement, and cleanup behavior can be tested without relying on
-  kernel timing. Returns ownership of socket, poller, and write token only on
-  success; on every throw it closes the poller and any current socket."
-  [endpoint addresses socket-opts deadline ops]
-  (let [poller ((:open-poller ops))
-        poller-transferred? (atom false)]
-    (try
-      (let [result
-            (loop [[address & more] addresses
-                   last-ex nil]
-              (when (deadline-expired? deadline (:now ops))
-                (throw (timeout-ex endpoint deadline last-ex)))
-              (let [attempt-result
-                    (try
-                      {:attempt ((:try-connect ops) address socket-opts)}
-                      (catch :default e {:error e}))]
-                (if-let [e (:error attempt-result)]
-                  (if (deadline-expired? deadline (:now ops))
-                    (throw (timeout-ex endpoint deadline e))
-                    ;; Mirror jolt.net/try-connect's candidate-vector contract:
-                    ;; every synchronous attempt failure is local to the
-                    ;; address/options combination and its socket is already
-                    ;; rolled back by jolt.net.
-                    (if (seq more)
-                      (recur more e)
-                      (throw e)))
-                  (let [attempt (:attempt attempt-result)
-                        socket (:jolt.net/socket attempt)
-                        status (:jolt.net/status attempt)]
-                    (if (deadline-expired? deadline (:now ops))
-                      (do
-                        (retire-attempt! ops poller nil socket)
-                        (throw (timeout-ex endpoint deadline last-ex)))
-                      (let [token-result
-                            (try
-                              {:token ((:register ops) poller socket #{:write})}
-                              (catch :default e {:error e}))]
-                        (if-let [e (:error token-result)]
-                          (do
-                            (retire-attempt! ops poller nil socket)
-                            (throw e))
-                          (let [token (:token token-result)]
-                            (cond
-                              (= net/connected status)
-                              (if (deadline-expired? deadline (:now ops))
-                                (do
-                                  (retire-attempt! ops poller token socket)
-                                  (throw (timeout-ex endpoint deadline last-ex)))
-                                {:socket socket
-                                 :write-poller poller
-                                 :write-token token})
-
-                              (= net/in-progress status)
-                              (let [completion
-                                    (try
-                                      (loop []
-                                        (let [now ((:now ops))]
-                                          (when (and deadline
-                                                     (>= now deadline))
-                                            (throw (timeout-ex endpoint deadline
-                                                               last-ex)))
-                                          (let [ready ((:await ops) poller
-                                                       (if deadline
-                                                         (remaining-ms deadline now)
-                                                         wait-quantum-ms))]
-                                            (if (empty? ready)
-                                              (recur)
-                                              (let [finished
-                                                    ((:finish ops) socket)]
-                                                (if (= net/in-progress finished)
-                                                  (recur)
-                                                  finished))))))
-                                      (catch :default e {:error e}))]
-                                (if (and (map? completion)
-                                         (:error completion))
-                                  (let [e (:error completion)]
-                                    (retire-attempt! ops poller token socket)
-                                    (if (= ::connect-timeout
-                                           (:err (ex-data e)))
-                                      (throw e)
-                                      (if (deadline-expired? deadline (:now ops))
-                                        (throw (timeout-ex endpoint deadline e))
-                                        (if (and (seq more)
-                                                 (candidate-connect-error? e))
-                                          (recur more e)
-                                          (throw e)))))
-                                  (cond
-                                    (not= net/connected completion)
-                                    (do
-                                      (retire-attempt! ops poller token socket)
-                                      (throw
-                                        (invalid-ex
-                                          :connect
-                                          "jolt.net returned an unknown completion status"
-                                          {:teensyp.client/status completion})))
-
-                                    (deadline-expired? deadline (:now ops))
-                                    (do
-                                      (retire-attempt! ops poller token socket)
-                                      (throw (timeout-ex endpoint deadline
-                                                         last-ex)))
-
-                                    :else
-                                    {:socket socket
-                                     :write-poller poller
-                                     :write-token token})))
-
-                              :else
-                              (do
-                                (retire-attempt! ops poller token socket)
-                                (throw
-                                  (invalid-ex
-                                    :connect
-                                    "jolt.net returned an unknown connect status"
-                                    {:teensyp.client/status status}))))))))))))]
-        (reset! poller-transferred? true)
-        result)
-      (finally
-        (when-not @poller-transferred?
-          (safe-call! (:close ops) poller))))))
-
-(defn- establish!
-  "Resolve exactly once and establish a non-blocking connection under deadline.
-  Kept as a source-level seam for deterministic semantic tests."
-  [endpoint socket-opts deadline ops]
-  (when (deadline-expired? deadline (:now ops))
-    (throw (timeout-ex endpoint deadline nil)))
-  (let [resolution
-        (try
-          {:addresses (vec ((:resolve ops) endpoint socket-opts))}
-          (catch :default e {:error e}))]
-    (if-let [e (:error resolution)]
-      (if (deadline-expired? deadline (:now ops))
-        (throw (timeout-ex endpoint deadline e))
-        (throw e))
-      (let [addresses (:addresses resolution)]
-        (when (deadline-expired? deadline (:now ops))
-          (throw (timeout-ex endpoint deadline nil)))
-        (when (empty? addresses)
-          (throw (invalid-ex :connect "endpoint resolved to no addresses"
-                             {:teensyp.client/endpoint endpoint})))
-        (dial-candidates! endpoint addresses socket-opts deadline ops)))))
-
-(defn- await-operation!
-  "Wait once. Returns false only when the deadline expires without a readiness
-  event. A readiness event wins the race with the deadline so the caller gets
-  one non-blocking probe that can preserve EOF, reset, or close."
-  [deadline now-fn await-fn]
-  (if-not deadline
-    (do (await-fn wait-quantum-ms) true)
-    (let [now (now-fn)]
-      (if (>= now deadline)
-        false
-        (let [timeout-ms (min wait-quantum-ms
-                              (remaining-ms deadline now))
-              ready (await-fn timeout-ms)]
-          (or (boolean (seq ready))
-              (< (now-fn) deadline)))))))
-
-(defn- send-all-loop!
-  ([try-write! wait! src off len]
-   (send-all-loop! try-write! wait! (constantly false) (fn [] nil)
-                   src off len))
-  ([try-write! wait! expired? timeout! src off len]
-   (loop [offset off
-          remaining len
-          readiness-probe? false]
-     (if (zero? remaining)
-       nil
-       (if (and (not readiness-probe?)
-                (expired?))
-         (timeout!)
-         (let [n (try-write! src offset remaining)]
-           (cond
-             (net/would-block? n)
-             (if (wait!)
-               ;; Even if the deadline elapsed while readiness was reported,
-               ;; probe once so a native reset/close is not rewritten as timeout.
-               (recur offset remaining true)
-               (timeout!))
-
-             (and (integer? n) (pos? n) (<= n remaining))
-             (recur (+ offset n) (- remaining n) false)
-
-             :else
-             (throw (invalid-ex
-                      :send
-                      "jolt.net returned an invalid non-blocking write result"
-                      {:teensyp.client/result n
-                       :teensyp.client/remaining remaining})))))))))
-
-(defn- receive-loop!
-  ([try-read! wait! dest off len]
-   (receive-loop! try-read! wait! (constantly false) (fn [] nil)
-                  dest off len))
-  ([try-read! wait! expired? timeout! dest off len]
-   (if (zero? len)
-     0
-     (loop [readiness-probe? false]
-       (if (and (not readiness-probe?)
-                (expired?))
-         (timeout!)
-         (let [n (try-read! dest off len)]
-           (cond
-             (net/would-block? n)
-             (if (wait!)
-               (recur true)
-               (timeout!))
-
-             (net/eof? n) nil
-             (and (integer? n) (pos? n) (<= n len)) n
-             :else
-             (throw (invalid-ex
-                      :receive
-                      "jolt.net returned an invalid non-blocking read result"
-                      {:teensyp.client/result n
-                       :teensyp.client/length len})))))))))
 
 (defn- ensure-open! [lifecycle op]
   (when-not (= :open (:phase @lifecycle))
@@ -482,163 +215,6 @@
           true
           (recur))))))
 
-(defn- close-resources!
-  [lifecycle read-poller write-poller socket]
-  (if-not (begin-close! lifecycle)
-    false
-    (let [first-error (atom nil)
-          close-one!
-          (fn [owned]
-            (try
-              (net/close! owned)
-              (catch :default e
-                (compare-and-set! first-error nil e))))]
-      (try
-        ;; Pollers first: blocked readers/writers wake before socket retirement.
-        (close-one! read-poller)
-        (close-one! write-poller)
-        (close-one! socket)
-        (finally
-          (swap! lifecycle assoc :phase :closed)))
-      (if-let [e @first-error]
-        (throw e)
-        true))))
-
-(defn- build-connection!
-  [{:keys [socket write-poller]}]
-  (let [read-poller (atom nil)]
-    (try
-      (reset! read-poller (net/open-poller))
-      (net/register! @read-poller socket #{:read})
-      (let [local-address (portable-endpoint (net/local-endpoint socket))
-            remote-address (portable-endpoint (net/peer-endpoint socket))
-            lifecycle (atom {:phase :open
-                             :read-eof? false
-                             :write-shutdown? false})
-            read-gate (operation-gate)
-            write-gate (operation-gate)
-            close-fn #(close-resources! lifecycle @read-poller write-poller socket)
-            send-timeout!
-            (fn [deadline]
-              ;; Terminal lifecycle state wins a deadline race.
-              (ensure-open! lifecycle :send)
-              (when (:write-shutdown? @lifecycle)
-                (throw (write-shutdown-ex)))
-              (throw (operation-timeout-ex :send deadline)))
-            receive-timeout!
-            (fn [deadline]
-              ;; EOF/close are transport outcomes, never timeout translations.
-              (ensure-open! lifecycle :receive)
-              (if (:read-eof? @lifecycle)
-                nil
-                (throw (operation-timeout-ex :receive deadline))))
-            send-fn
-            (fn [src off len deadline]
-              (check-slice! :send src off len)
-              ;; Check terminal state before deadline acquisition so a caller
-              ;; never sees a closed or half-closed connection as a timeout.
-              (ensure-open! lifecycle :send)
-              (when (:write-shutdown? @lifecycle)
-                (throw (write-shutdown-ex)))
-              (if (zero? len)
-                nil
-                (let [result
-                      (with-gate
-                        write-gate deadline monotonic-now
-                        (fn []
-                          (ensure-open! lifecycle :send)
-                          (when (:write-shutdown? @lifecycle)
-                            (throw (write-shutdown-ex)))
-                          (send-all-loop!
-                            #(net/try-write-bytes! socket %1 %2 %3)
-                            #(await-operation!
-                               deadline monotonic-now
-                               (fn [timeout-ms]
-                                 (net/await-ready write-poller timeout-ms)))
-                            #(deadline-expired? deadline monotonic-now)
-                            #(send-timeout! deadline)
-                            src off len)))]
-                  (if (= gate-timeout result)
-                    (send-timeout! deadline)
-                    result))))
-            receive-fn
-            (fn [dest off len deadline]
-              (check-slice! :receive dest off len)
-              (ensure-open! lifecycle :receive)
-              (cond
-                (zero? len) 0
-                (:read-eof? @lifecycle) nil
-                :else
-                (let [result
-                      (with-gate
-                        read-gate deadline monotonic-now
-                        (fn []
-                          (ensure-open! lifecycle :receive)
-                          (cond
-                            (zero? len) 0
-                            (:read-eof? @lifecycle) nil
-                            :else
-                            (let [read-result
-                                  (receive-loop!
-                                    #(net/try-read-bytes! socket %1 %2 %3)
-                                    #(await-operation!
-                                       deadline monotonic-now
-                                       (fn [timeout-ms]
-                                         (net/await-ready @read-poller
-                                                          timeout-ms)))
-                                    #(deadline-expired? deadline monotonic-now)
-                                    #(receive-timeout! deadline)
-                                    dest off len)]
-                              (when (nil? read-result)
-                                (swap! lifecycle
-                                       #(if (= :open (:phase %))
-                                          (assoc % :read-eof? true)
-                                          %)))
-                              read-result))))]
-                  (if (= gate-timeout result)
-                    (receive-timeout! deadline)
-                    result))))
-            shutdown-write-fn
-            (fn []
-              (with-gate
-                write-gate
-                (fn []
-                  (ensure-open! lifecycle :shutdown-write)
-                  (if (:write-shutdown? @lifecycle)
-                    false
-                    (do
-                      (net/shutdown! socket :write)
-                      (swap! lifecycle
-                             #(if (= :open (:phase %))
-                                (assoc % :write-shutdown? true)
-                                %))
-                      true)))))
-            info-fn
-            (fn []
-              (let [state @lifecycle]
-                {:local-address local-address
-                 :remote-address remote-address
-                 :state (:phase state)
-                 :closed? (not= :open (:phase state))
-                 :read-eof? (:read-eof? state)
-                 :write-shutdown? (:write-shutdown? state)}))]
-        {connection-marker true
-         :local-address local-address
-         :remote-address remote-address
-         close-fn-key close-fn
-         closed-fn-key #(not= :open (:phase @lifecycle))
-         info-fn-key info-fn
-         send-fn-key send-fn
-         receive-fn-key receive-fn
-         shutdown-write-fn-key shutdown-write-fn
-         ;; jolt's with-open recognizes a map's unqualified zero-arity :close.
-         :close (fn [] (close-fn) nil)})
-      (catch :default e
-        (when @read-poller
-          (safe-call! net/close! @read-poller))
-        (safe-call! net/close! write-poller)
-        (safe-call! net/close! socket)
-        (throw e)))))
 
 (defn- deadline-for [opts now]
   (let [absolute? (contains? opts :deadline-nanos)
@@ -671,10 +247,172 @@
                    ":connect-timeout-ms must be nil or a non-negative integer"
                    {:teensyp.client/connect-timeout-ms timeout})))))))
 
-(defn connect-endpoint
-  "Connect to a `jolt.net/endpoint` and return an opaque blocking connection.
+(defn- socket-endpoint [address port]
+  (let [host (.getHostAddress address)]
+    {:host host :port port :family (if (and host (.contains host ":")) :ipv6 :ipv4)}))
 
-  Options accepted by jolt.net (for example `:no-delay?` and
+(defn- dial-socket!
+  "Resolve once, then give every address the remainder of one deadline.
+  Socket.connect uses Jolt's fiber-aware readiness wait on a fiber."
+  [endpoint opts deadline]
+  (let [host (or (:jolt.net/host endpoint) (:host endpoint))
+        port (or (:jolt.net/port endpoint) (:port endpoint))]
+    (when-not (and (string? host) (integer? port) (<= 0 port 65535))
+      (throw (invalid-ex :connect "expected a host and TCP port"
+                         {:teensyp.client/endpoint endpoint})))
+    (when (deadline-expired? deadline monotonic-now)
+      (throw (timeout-ex endpoint deadline nil)))
+    (let [addresses (seq (InetAddress/getAllByName host))]
+      (when (deadline-expired? deadline monotonic-now)
+        (throw (timeout-ex endpoint deadline nil)))
+      (when-not addresses
+        (throw (invalid-ex :connect "endpoint resolved to no addresses"
+                           {:teensyp.client/endpoint endpoint})))
+      (loop [[address & more] addresses last-error nil]
+        (when (deadline-expired? deadline monotonic-now)
+          (throw (timeout-ex endpoint deadline last-error)))
+        (let [socket (Socket.)
+              result (try
+                       (when (contains? opts :no-delay?)
+                         (.setTcpNoDelay socket (boolean (:no-delay? opts))))
+                       (when-let [n (:recv-buffer-size opts)]
+                         (.setReceiveBufferSize socket (int n)))
+                       (let [remaining (when deadline
+                                         (remaining-ms deadline (monotonic-now)))
+                             timeout (if remaining (int (max 1 remaining)) 0)]
+                         (.connect socket (InetSocketAddress. address (int port)) timeout))
+                       {:socket socket}
+                       (catch :default e
+                         (try (.close socket) (catch :default _ nil))
+                         {:error e}))]
+          (if-let [s (:socket result)]
+            (if (deadline-expired? deadline monotonic-now)
+              (do (.close s) (throw (timeout-ex endpoint deadline last-error)))
+              s)
+            (if (seq more)
+              (recur more (:error result))
+              (throw (if (deadline-expired? deadline monotonic-now)
+                       (timeout-ex endpoint deadline (:error result))
+                       (:error result))))))))))
+
+(defn- build-socket-connection! [^Socket socket]
+  (let [local-address (socket-endpoint (.getLocalAddress socket) (.getLocalPort socket))
+        remote-address (socket-endpoint (.getInetAddress socket) (.getPort socket))
+        lifecycle (atom {:phase :open :read-eof? false :write-shutdown? false})
+        read-gate (operation-gate)
+        write-gate (operation-gate)
+        input (.getInputStream socket)
+        output (.getOutputStream socket)
+        ensure! (fn [op] (ensure-open! lifecycle op))
+        timeout! (fn [op deadline]
+                   (ensure! op)
+                   (throw (operation-timeout-ex op deadline)))
+        close-fn (fn []
+                   (if (begin-close! lifecycle)
+                     (do
+                       (try (.close socket)
+                            (finally (swap! lifecycle assoc :phase :closed)))
+                       true)
+                     false))
+        send-fn
+        (fn [src off len deadline]
+          (check-slice! :send src off len)
+          (ensure! :send)
+          (when (:write-shutdown? @lifecycle) (throw (write-shutdown-ex)))
+          (when (and deadline (deadline-expired? deadline monotonic-now))
+            (timeout! :send deadline))
+          (if (zero? len)
+            nil
+            (let [result
+                  (with-gate write-gate deadline monotonic-now
+                    (fn []
+                      (ensure! :send)
+                      (when (:write-shutdown? @lifecycle) (throw (write-shutdown-ex)))
+                      (let [completed (promise)
+                            watchdog
+                            (when deadline
+                              (future
+                                (let [ms (remaining-ms deadline (monotonic-now))]
+                                  (when (pos? ms) (Thread/sleep (long ms)))
+                                  (when-not (realized? completed)
+                                    ;; Jolt has no per-write SO_SNDTIMEO API. A
+                                    ;; timed-out write retires the connection so
+                                    ;; it cannot later emit bytes out of order.
+                                    (close-fn)))))]
+                        (try
+                          (.write output src (int off) (int len))
+                          (when (and deadline (deadline-expired? deadline monotonic-now))
+                            (timeout! :send deadline))
+                          nil
+                          (catch :default e
+                            (if (and deadline (deadline-expired? deadline monotonic-now))
+                              (throw (operation-timeout-ex :send deadline))
+                              (throw e)))
+                          (finally
+                            (deliver completed true)
+                            (when watchdog (future-cancel watchdog)))))))]
+              (if (= gate-timeout result) (timeout! :send deadline) result))))
+        receive-fn
+        (fn [dest off len deadline]
+          (check-slice! :receive dest off len)
+          (ensure! :receive)
+          (cond
+            (zero? len) 0
+            (:read-eof? @lifecycle) nil
+            :else
+            (let [result
+                  (with-gate read-gate deadline monotonic-now
+                    (fn []
+                      (ensure! :receive)
+                      (if (:read-eof? @lifecycle)
+                        nil
+                        (let [remaining (when deadline
+                                          (remaining-ms deadline (monotonic-now)))]
+                          (when (and deadline (zero? remaining))
+                            (timeout! :receive deadline))
+                          (.setSoTimeout socket (int (or remaining 0)))
+                          (try
+                            (let [n (.read input dest (int off) (int len))]
+                              (if (neg? n)
+                                (do (swap! lifecycle assoc :read-eof? true) nil)
+                                n))
+                            (catch SocketTimeoutException _
+                              (timeout! :receive deadline)))))))]
+              (if (= gate-timeout result) (timeout! :receive deadline) result))))
+        shutdown-fn
+        (fn []
+          (with-gate write-gate
+            (fn []
+              (ensure! :shutdown-write)
+              (if (:write-shutdown? @lifecycle)
+                false
+                (do (.shutdownOutput socket)
+                    (swap! lifecycle assoc :write-shutdown? true)
+                    true)))))
+        info-fn
+        (fn []
+          (let [state @lifecycle]
+            {:local-address local-address
+             :remote-address remote-address
+             :state (:phase state)
+             :closed? (not= :open (:phase state))
+             :read-eof? (:read-eof? state)
+             :write-shutdown? (:write-shutdown? state)}))]
+    {connection-marker true
+     :local-address local-address
+     :remote-address remote-address
+     close-fn-key close-fn
+     closed-fn-key #(not= :open (:phase @lifecycle))
+     info-fn-key info-fn
+     send-fn-key send-fn
+     receive-fn-key receive-fn
+     shutdown-write-fn-key shutdown-fn
+     :close (fn [] (close-fn) nil)}))
+
+(defn connect-endpoint
+  "Connect to a host/port endpoint and return an opaque blocking connection.
+
+  Socket options (for example `:no-delay?` and
   `:recv-buffer-size`) pass through. Deadline policy is either
   `:connect-timeout-ms` (default 30000), explicit
   `:connect-timeout-ms nil` for an unbounded connect, or an absolute
@@ -683,18 +421,15 @@
   between candidates."
   ([endpoint] (connect-endpoint endpoint {}))
   ([endpoint opts]
-   (let [ops (real-connector-ops)
-         now ((:now ops))
-         deadline (deadline-for opts now)
-         socket-opts (dissoc opts :connect-timeout-ms :deadline-nanos)
-         established (establish! endpoint socket-opts deadline ops)]
-     (build-connection! established))))
+   (let [deadline (deadline-for opts (monotonic-now))
+         socket-opts (dissoc opts :connect-timeout-ms :deadline-nanos)]
+     (build-socket-connection! (dial-socket! endpoint socket-opts deadline)))))
 
 (defn connect
   "Connect to host and port. See [[connect-endpoint]] for options."
   ([host port] (connect host port {}))
   ([host port opts]
-   (connect-endpoint (net/endpoint host port) opts)))
+   (connect-endpoint {:host host :port port} opts)))
 
 (defn connection? [x]
   (and (map? x) (true? (get x connection-marker))))
@@ -766,7 +501,7 @@
   ((get connection shutdown-write-fn-key)))
 
 (defn close!
-  "Close both persistent pollers and the socket. Idempotent: returns true only
+  "Close the owned socket. Idempotent: returns true only
   for the call that began close."
   [connection]
   (require-connection! connection :close)
@@ -779,8 +514,8 @@
   ((get connection closed-fn-key)))
 
 (defn connection-info
-  "Return transport-neutral endpoint and lifecycle data. No socket, poller, or
-  native descriptor is exposed."
+  "Return transport-neutral endpoint and lifecycle data. No socket or native
+  descriptor is exposed."
   [connection]
   (require-connection! connection :connection-info)
   ((get connection info-fn-key)))
