@@ -1,3 +1,5 @@
 .jolt-cache/
+.jolt-gitlibs/
+deps.local.edn
 .jolt/
 refs/

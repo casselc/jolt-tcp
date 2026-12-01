@@ -4,7 +4,7 @@
   `position` and `limit` (volatiles), mirroring java.nio.ByteBuffer's relative
   read/write model: 0 <= position <= limit <= capacity. Backing by a byte-array
   (rather than raw ffi memory) keeps handler-created buffers GC-managed and
-  leak-safe; jolt.net borrows exact array slices at the socket edge without a
+  leak-safe; Jolt's socket streams accept byte-array slices at the edge without a
   native staging buffer.
 
   Charset note: jolt has no java.nio.charset.Charset, so charset arguments are

@@ -327,9 +327,9 @@
                           :got-len (alength ^bytes got)})))))))))))
 
 ;; --- 5. a single large write ------------------------------------------------
-;; The jolt.net byte API may make partial progress or report would-block as the
-;; socket buffer fills. The server must retain the exact Buffer, resume from its
-;; advanced position, and credit write-limit capacity back per send.
+;; Jolt's Socket stream may need several native sends as the socket buffer
+;; fills. The server must write the whole Buffer before settling completion and
+;; release its admission credit only after the result is known.
 (defn- prop-large-single-write []
   (with-server {:handler single-big-write-handler
                 :write-buffer-size (* 4 1024 1024)}
@@ -372,12 +372,10 @@
 ;; that must agree with the buffer-level one under arbitrary chunking.
 ;;
 ;; This used to be quarantined for a producer/consumer wedge and pre-EOF
-;; truncation. The stream now closes its channel on peer-eof-notified? (after
-;; every pre-EOF byte is visible), its finally releases a producer parked on
-;; >!!, flags no longer recursively acquire the socket lock, and jolt.net token
-;; identity plus owned-close retirement replace raw-fd lifecycle management. The
-;; property is back in the gate after 30 consecutive 25-case stress runs
-;; completed cleanly.
+;; truncation. The stream closes its channel on peer-eof-notified? (after
+;; every pre-EOF byte is visible), and its finally releases a producer parked
+;; on >!!. Jolt owns the native socket lifetime; this property checks the
+;; adapter's line framing and close behavior over real loopback connections.
 (defn- prop-stream-line-framing []
   (with-server {:handler (stream/stream-handler
                           (fn [conn]
