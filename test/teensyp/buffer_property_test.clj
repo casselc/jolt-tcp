@@ -148,6 +148,16 @@
           (h/fprn :minimal-region (dissoc region :arr) :needle needle)
           (is (= expected (buf/index-of b (unchecked-byte needle)))))))
 
+(deftest index-of-signed-byte-boundaries
+  (let [b (buf/wrap (byte-array [(byte 0) (byte -1) (byte 10)]))]
+    (is (= 1 (buf/index-of b -1)))
+    (is (= 1 (buf/index-of b 255)))
+    (is (= 0 (buf/index-of b 256)))
+    (is (= 2 (buf/index-of b 10)))
+    (buf/set-position! b 2)
+    (is (= -1 (buf/index-of b 255)))
+    (is (= 2 (buf/index-of b 10)))))
+
 ;; --- 7. index-of-array agrees with a naive scan ----------------------------
 ;; Expected to fail before the fix: the loop bound stops one index short, so a
 ;; needle sitting in the last needle-length bytes is never tested.
@@ -213,6 +223,20 @@
   ;; Blank lines mid-stream, both terminators — the CRLFCRLF header terminator.
   (let [b (buf/str->buffer "a\r\n\r\nb\r\n" "UTF-8")]
     (is (= ["a" "" "b"] (repeatedly 3 #(buf/read-line b "UTF-8"))))))
+
+(deftest line-decoding-uses-the-buffer-slice
+  (let [strict (doto (buf/str->buffer "skip|hé\r\n\r\nbad\n" "UTF-8")
+                 (buf/set-position! 5))
+        permissive (doto (buf/str->buffer "skip|hé\n" "UTF-8")
+                     (buf/set-position! 5))]
+    (with-redefs [buf/get-bytes!
+                  (fn [& _] (throw (ex-info "line decoder copied bytes" {})))]
+      (is (= "hé" (buf/read-line-strict strict "UTF-8")))
+      (is (= "" (buf/read-line-strict strict "UTF-8")))
+      (is (= ::buf/bare-lf (buf/read-line-strict strict "UTF-8")))
+      (is (zero? (buf/remaining strict)))
+      (is (= "hé" (buf/read-line permissive "UTF-8")))
+      (is (zero? (buf/remaining permissive))))))
 
 ;; --- 9. copy conservation --------------------------------------------------
 (deftest copy-conserves-bytes

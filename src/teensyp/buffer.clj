@@ -105,10 +105,11 @@
 (defn index-of
   "First index of byte `needle` at/after position, else -1."
   ^long [b needle]
-  (let [^bytes arr (:arr b) lim (long @(:limit b)) needle (ub needle)]
+  (let [^bytes arr (:arr b) lim (long @(:limit b))
+        needle (unchecked-byte (long needle))]
     (loop [i (long @(:position b))]
       (if (< i lim)
-        (if (= needle (ub (aget arr i))) i (recur (inc i)))
+        (if (= needle (aget arr i)) i (recur (inc i)))
         -1))))
 
 (defn- matches-tail? [b ^long index ^bytes needle]
@@ -152,10 +153,13 @@
       ;; position 0) or a byte already consumed by the previous read-line.
       (let [len (if (and (> index start) (= CR (ub (get-byte b (dec index)))))
                   (- index start 1)
-                  (- index start))
-            bs  (get-bytes! b len)]
-        (set-position! b (inc index))
-        (String. bs (cs charset))))))
+                  (- index start))]
+        ;; String accepts the live byte-array slice; copying the line first
+        ;; allocates another array for every request/header field.
+        (set-position! b (+ start len))
+        (let [line (String. ^bytes (:arr b) (int start) (int len) (cs charset))]
+          (set-position! b (inc index))
+          line)))))
 
 (defn read-line-strict
   "Like [[read-line]], but a line **must** be terminated by CRLF.
@@ -187,9 +191,11 @@
       ;; (dec index) would read a byte the previous read already consumed.
       (if-not (and (> index start) (= CR (ub (get-byte b (dec index)))))
         (do (set-position! b (inc index)) ::bare-lf)
-        (let [bs (get-bytes! b (- index start 1))]
-          (set-position! b (inc index))
-          (String. bs (cs charset)))))))
+        (let [len (- index start 1)]
+          (set-position! b (+ start len))
+          (let [line (String. ^bytes (:arr b) (int start) (int len) (cs charset))]
+            (set-position! b (inc index))
+            line))))))
 
 (defn copy
   "Copy src's remaining into dest until dest is full or src is exhausted;

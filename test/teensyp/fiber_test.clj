@@ -47,7 +47,8 @@
 
 (deftest write-completion-and-close-callbacks
   (let [written (promise)
-        closed (promise)
+        closed-first (promise)
+        closed-second (promise)
         close-count (atom 0)
         server (tcp/run-server
                  :port 0
@@ -57,9 +58,10 @@
                     (let [outcome (tcp/write-completion socket (buf/wrap (utf8 "one")))]
                       (tcp/write socket (buf/wrap (utf8 "two"))
                                  #(deliver written true))
-                      (tcp/close socket #(swap! close-count inc))
                       (tcp/close socket #(do (swap! close-count inc)
-                                             (deliver closed true)))
+                                             (deliver closed-first true)))
+                      (tcp/close socket #(do (swap! close-count inc)
+                                             (deliver closed-second true)))
                       outcome))
                    ([state _socket _buffer] state)
                    ([state _exception]
@@ -73,11 +75,36 @@
                  (recur (str acc (text chunk)))
                  acc))))
       (is (true? (wait! written)))
-      (is (true? (wait! closed)))
+      (is (true? (wait! closed-first)))
+      (is (true? (wait! closed-second)))
       (is (= 2 @close-count))
       (finally
         (client/close! conn)
         (tcp/stop-server server)))))
+
+(deftest write-uses-the-buffer-slice
+  (let [payload (doto (buf/wrap (utf8 "xxsliceYY"))
+                  (buf/set-position! 2)
+                  (buf/set-limit! 7))
+        outcome (promise)]
+    (with-redefs [buf/get-bytes!
+                  (fn [& _] (throw (ex-info "writer copied bytes" {})))]
+      (let [server (tcp/run-server
+                     :port 0
+                     :handler (fn
+                                ([socket]
+                                 (deliver outcome (tcp/write-completion socket payload))
+                                 (tcp/close socket)
+                                 nil)
+                                ([state _socket _buffer] state)
+                                ([_state _exception] nil)))
+            conn (client/connect "127.0.0.1" (:port server))]
+        (try
+          (is (= "slice" (text (client/receive-at-most! conn 5
+                                                         {:timeout-ms 2000}))))
+          (is (= :written (:status (wait! (wait! outcome)))))
+          (is (= 7 (buf/position payload)))
+          (finally (client/close! conn) (tcp/stop-server server)))))))
 
 (deftest client-deadlines-and-idempotent-close
   (let [server (tcp/run-server :port 0 :handler echo-handler)

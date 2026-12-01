@@ -57,7 +57,10 @@ Important options:
 `write` queues a `teensyp.buffer/Buffer`; its optional callback runs only after
 a successful full write. `write-completion` returns a promise settled with
 `{:status :written}` or `{:status :failed :exception ex}`. Queue limits fail
-synchronously. `close` queues retirement behind accepted writes; repeated
+synchronously. The writer sends the Buffer's backing byte-array slice directly;
+the caller must leave that Buffer and its bytes unchanged until the write
+callback or completion settles. The transport advances the Buffer position as
+it sends. `close` queues retirement behind accepted writes; repeated
 calls are safe, and close callbacks run after retirement. `pause-reads` and
 `resume-reads` control backpressure; resume replays buffered bytes even if the
 peer has sent nothing new. `peer-closed?` reports observed read EOF, while

@@ -14,6 +14,7 @@
 (def ^:const CLOSED 0x04)
 (def ^:const EOF 0x20)
 (def ^:const EOF-SEEN 0x40)
+(def ^:private no-bytes (byte-array 0))
 
 (declare report-error)
 
@@ -274,7 +275,8 @@
               #(do (when terminal? (reset! (:eof-notified? ctx) true))
                    (handler @(:state ctx) ctx view)))
             consumed (buf/position view)
-            remaining (buf/get-bytes! view (buf/remaining view))]
+            left (buf/remaining view)
+            remaining (if (zero? left) no-bytes (buf/get-bytes! view left))]
         (reset! (:state ctx) next-state)
         (if (and (pos? consumed)
                  (pos? (alength remaining))
@@ -292,7 +294,7 @@
     (try
       (let [initial (fiber-handle! ctx #(handler ctx))]
         (reset! (:state ctx) initial)
-        (loop [unread (byte-array 0)]
+        (loop [unread no-bytes]
           (cond
             (:closing? @(:outbox ctx)) nil
             @(:eof? ctx) nil
@@ -309,7 +311,9 @@
                         (.read input scratch 0 (int (max 1 (- cap (alength unread)))))
                         (catch SocketTimeoutException _ 0))
                     terminal? (neg? n)
-                    all (if terminal? unread (fiber-concat unread scratch n))]
+                    all (if (or terminal? (zero? n))
+                          unread
+                          (fiber-concat unread scratch n))]
                 (when terminal? (reset! (:eof? ctx) true))
                 (let [remaining
                       (if (or terminal? (pos? n))
@@ -336,8 +340,13 @@
             (do
               (try
                 (let [n (buf/remaining item)
-                      bytes (buf/get-bytes! item n)]
-                  (.write output bytes 0 (int n))
+                      off (buf/position item)
+                      ^bytes bytes (:arr item)]
+                  ;; The caller owns this Buffer until settlement. Jolt's
+                  ;; OutputStream accepts a byte-array slice, so avoid making
+                  ;; a second full-size copy for every queued write.
+                  (buf/set-position! item (+ off n))
+                  (.write output bytes (int off) (int n))
                   (when completion
                     (deliver completion {:status :written}))
                   (when callback (submit-callback srv callback))
