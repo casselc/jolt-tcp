@@ -46,6 +46,7 @@ Important options:
 | `:read-buffer-size` | 8192 | Maximum unconsumed read buffer, plus one byte to identify an overlong item |
 | `:write-buffer-size` | 32768 | Maximum bytes admitted to a connection's write queue |
 | `:write-queue-size` | 64 | Maximum queued write entries |
+| `:write-diagnostics?` | false | Enable ordered write timing markers and per-write clocks |
 | `:pool-size` | 4 | Handler executor workers or dedicated fiber carriers |
 | `:handler-dispatch` | `:executor` | `:executor` or opt-in `:fiber`; the latter does not accept a supplied `:executor` |
 | `:callback-pool-size` | 2 | Write and control callback workers |
@@ -80,6 +81,32 @@ task. The caller must account for completion and errors of the scheduled work.
 `socket-info` exposes numeric local and remote endpoint maps. The former raw
 `:fd` diagnostic is `nil` because Jolt's owned `Socket` does not publish its
 descriptor.
+
+### Sampled write diagnostics
+
+With `:write-diagnostics? true`, a caller can bracket one sampled response's
+queued writes:
+
+```clojure
+(let [marker (tcp/begin-write-diagnostic! socket)]
+  (tcp/write socket response-buffer)
+  (when marker
+    (tcp/end-write-diagnostic! socket marker report-result!)))
+```
+
+The start marker must be queued before the response's first write and the end
+marker after its last write. The callback receives `:status` (`:written` or
+`:failed`), `:write-count`, `:bytes`, `:start-marker-wait-ns`,
+`:first-write-queue-wait-ns`, `:write-queue-wait-ns`, `:native-write-ns`,
+`:end-marker-wait-ns`, `:callback-schedule-ns`, and
+`:last-write-to-callback-ns`. Queue wait is summed across writes and can
+overlap; do not add it to wall-clock phases. Marker wait measures time before
+the writer takes each marker; callback scheduling starts when the end marker
+submits the callback. Exactly one segment may be outstanding per connection;
+an overlapping start returns `nil`. Separate connections are independent.
+Each connection can hold at most two diagnostic markers beyond the data queue
+entry limit. A rejected end marker throws synchronously and cancels its segment.
+When disabled, normal writes make no timing calls or diagnostic allocations.
 
 ## Client
 
@@ -122,7 +149,7 @@ JOLT_HEGEL_REQUIRED=1 jolt -M:test
 ```
 
 `jolt-hegel` is pinned in the test alias only. The gate runs public server and
-client acceptance checks, buffer properties, and six generated real-loopback
+client acceptance checks, buffer properties, and seven generated real-loopback
 properties covering split reads, line framing, queued callback order,
 pause/resume, large writes, and stream lines. A focused [Quint lifecycle
 model](model/README.md) checks write settlement and stop ownership. The
