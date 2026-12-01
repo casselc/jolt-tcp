@@ -192,6 +192,7 @@
 ;; time and each is set before connect and read on accept.
 (def ^:private write-plan (atom []))
 (def ^:private big-payload (atom (byte-array 0)))
+(def ^:private slice-plan (atom nil))
 
 (defn- chained-write-handler
   ;; Each write's completion callback queues the next, so the bytes can only
@@ -213,6 +214,18 @@
   ([sock]
    (tcp/write sock (buf/wrap @big-payload))
    (tcp/close sock)
+   nil)
+  ([state _ _] state)
+  ([_state _ex] nil))
+
+(defn- bounded-slice-handler
+  ([sock]
+   (let [{:keys [buffer admission]} @slice-plan]
+     (deliver admission
+              (try
+                {:completion (tcp/write-completion sock buffer)}
+                (catch :default e {:error e})))
+     (tcp/close sock))
    nil)
   ([state _ _] state)
   ([_state _ex] nil))
@@ -367,7 +380,86 @@
                     (fail! "server/large-write/corrupt"
                            {:write-size n :first-diff diff}))))))))))))
 
-;; --- 6. the stream layer frames lines the same way ------------------------
+;; --- 6. admission and ownership of a sliced write Buffer ------------------
+;; The queue's byte limit applies to [position,limit), not backing capacity.
+;; Rejected buffers remain untouched; accepted buffers advance only after the
+;; writer processes the slice. Each case uses a new connection and Buffer.
+(defn- prop-bounded-write-slice []
+  (with-server {:handler bounded-slice-handler
+                :write-buffer-size 32 :write-queue-size 1}
+    (fn [port]
+      (guarded
+       "write admission uses live slice and preserves buffer ownership"
+       (fn []
+         (h/run-test!
+          (property-run-opts
+           (assoc run-opts :test-cases 40 :name "server/bounded-write-slice"
+                  :coverage {:scope :exploration
+                             :requirements {"write-slice/accepted" {:min-count 1}
+                                            "write-slice/rejected" {:min-count 1}}}))
+          (fn [_]
+            (g/let [over? (g/boolean)
+                    prefix (g/bytes 1 8)
+                    payload (if over? (g/bytes 33 64)
+                                (g/bytes 0 32))
+                    suffix (g/bytes 1 8)
+                  prefix-size (alength ^bytes prefix)
+                  payload-size (alength ^bytes payload)
+                  suffix-size (alength ^bytes suffix)
+                  backing (byte-array (+ prefix-size payload-size suffix-size))
+                  _ (System/arraycopy prefix 0 backing 0 prefix-size)
+                  _ (System/arraycopy payload 0 backing prefix-size payload-size)
+                  _ (System/arraycopy suffix 0 backing (+ prefix-size payload-size)
+                                      suffix-size)
+                  buffer (doto (buf/wrap backing)
+                           (buf/set-position! prefix-size)
+                           (buf/set-limit! (+ prefix-size payload-size)))
+                  admission (promise)]
+              (h/event! (if (<= payload-size 32)
+                          "write-slice/accepted" "write-slice/rejected"))
+              (reset! slice-plan {:buffer buffer :admission admission})
+              (let [got (exchange port [])
+                    result (deref admission 2000 :timeout)
+                    accepted? (<= payload-size 32)]
+                (h/fprn :prefix-size prefix-size :payload-size payload-size
+                        :suffix-size suffix-size)
+                (check-drain! "server/bounded-write-slice" got
+                              {:payload-size payload-size})
+                (when (= result :timeout)
+                  (fail! "server/bounded-write-slice/admission-timeout"
+                         {:payload-size payload-size}))
+                (if accepted?
+                  (do
+                    (when (:error result)
+                      (fail! "server/bounded-write-slice/unexpected-rejection"
+                             {:payload-size payload-size
+                              :err (:err (ex-data (:error result)))}))
+                    (let [settled (deref (:completion result) 2000 :timeout)]
+                      (when-not (= :written (:status settled))
+                        (fail! "server/bounded-write-slice/unsettled"
+                               {:payload-size payload-size :settled settled})))
+                    (when-not (= (mapv #(bit-and (long %) 0xff) payload)
+                                 (mapv #(bit-and (long %) 0xff) got))
+                      (fail! "server/bounded-write-slice/wrong-bytes"
+                             {:payload-size payload-size :got-size (alength ^bytes got)}))
+                    (when-not (= (+ prefix-size payload-size) (buf/position buffer))
+                      (fail! "server/bounded-write-slice/cursor"
+                             {:payload-size payload-size
+                              :position (buf/position buffer)})))
+                  (do
+                    (when-not (= :teensyp.server/write-queue-over-capacity
+                                 (:err (ex-data (:error result))))
+                      (fail! "server/bounded-write-slice/expected-rejection"
+                             {:payload-size payload-size :result result}))
+                    (when-not (= prefix-size (buf/position buffer))
+                      (fail! "server/bounded-write-slice/rejected-cursor"
+                             {:payload-size payload-size
+                              :position (buf/position buffer)}))
+                    (when-not (zero? (alength ^bytes got))
+                      (fail! "server/bounded-write-slice/rejected-bytes"
+                             {:payload-size payload-size :got-size (alength ^bytes got)})))))))))))))
+
+;; --- 7. the stream layer frames lines the same way ------------------------
 ;; teensyp.stream had no generative coverage at all, and its own conn-read-line
 ;; is a second, independent line scanner (over a core.async channel of chunks)
 ;; that must agree with the buffer-level one under arbitrary chunking.
@@ -426,6 +518,7 @@
           (prop-write-callback-ordering)
           (prop-pause-resume-conserves)
           (prop-large-single-write)
+          (prop-bounded-write-slice)
           (prop-stream-line-framing))
     "echo-chunking" (prop-echo-conservation :executor)
     "echo-chunking-fiber" (prop-echo-conservation :fiber)
@@ -433,6 +526,7 @@
     "write-ordering" (prop-write-callback-ordering)
     "pause-resume" (prop-pause-resume-conserves)
     "large-write" (prop-large-single-write)
+    "bounded-write-slice" (prop-bounded-write-slice)
     "stream-lines" (prop-stream-line-framing)
     (throw (ex-info "Unknown TEENSYP_HEGEL_ONLY property"
                     {:value (nonblank-env "TEENSYP_HEGEL_ONLY")})))

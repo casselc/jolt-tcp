@@ -149,10 +149,10 @@ jolt -A:test -m hegel.install
 JOLT_HEGEL_REQUIRED=1 jolt -M:test
 ```
 
-`jolt-hegel` is pinned in the test alias only. The gate runs public server and
-client acceptance checks, buffer properties, and seven generated real-loopback
+`jolt-hegel` v0.9.2 is pinned in the test alias only. The gate runs public server and
+client acceptance checks, buffer properties, and eight generated real-loopback
 properties covering split reads, line framing, queued callback order,
-pause/resume, large writes, and stream lines. A focused [Quint lifecycle
+pause/resume, large writes, bounded write slices, and stream lines. A focused [Quint lifecycle
 model](model/README.md) checks write settlement and stop ownership. The
 older reactor-specific design notes under `docs/` are historical and do not
 specify this fiber implementation.
