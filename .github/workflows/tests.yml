@@ -15,7 +15,7 @@ jobs:
             runner: ubuntu-24.04
             sha256: 947c850f1b8ba3a6b15da8f9584f411729107f30c190738193897289d22bca21
           - name: macOS arm64
-            runner: macos-14
+            runner: macos-26
             sha256: 97cc4227b6fe2b61a6f6fb0bb3e39d75baf0d2473f411ead00d87d9244cd09e5
     env:
       JOLT_CACHE_DIR: ${{ github.workspace }}/.jolt-cache-0832
