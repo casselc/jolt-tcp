@@ -68,3 +68,10 @@ jobs:
             --main TransportLifecycle --backend=typescript \
             --invariant=allSafety --max-steps=12 --max-samples=10000 \
             --seed=0x63f0137cb1874 --verbosity=0
+          $quint typecheck model/read-frame-ownership.qnt
+          $quint test model/read-frame-ownership.qnt \
+            --main ReadFrameOwnershipTests --backend=typescript --max-samples=1
+          $quint run model/read-frame-ownership.qnt \
+            --main ReadFrameOwnership --backend=typescript \
+            --invariant=allSafety --max-steps=14 --max-samples=10000 \
+            --seed=0x63f0137cb1874 --verbosity=0
