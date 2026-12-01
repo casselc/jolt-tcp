@@ -172,6 +172,7 @@
                       (tcp/end-write-diagnostic! socket first-marker
                                                  #(deliver first-result %)))
                     (wait! first-result)
+                    (tcp/write socket (buf/wrap (utf8 "middle")))
                     (let [second-marker (tcp/begin-write-diagnostic! socket)]
                       (tcp/write socket (buf/wrap (utf8 "next")))
                       (tcp/end-write-diagnostic! socket second-marker
@@ -182,9 +183,9 @@
                    ([_state _exception] nil)))
         conn (client/connect "127.0.0.1" (:port server))]
     (try
-      (is (= "priorsamplenext"
+      (is (= "priorsamplemiddlenext"
              (loop [acc ""]
-               (if-let [chunk (client/receive-at-most! conn 15 {:timeout-ms 2000})]
+               (if-let [chunk (client/receive-at-most! conn 21 {:timeout-ms 2000})]
                  (recur (str acc (text chunk)))
                  acc))))
       (let [first (wait! first-result)

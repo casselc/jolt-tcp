@@ -190,10 +190,13 @@
           (recur))))))
 
 (defn- fiber-queue! [ctx item callback completion]
-  (let [size (if (instance? teensyp.buffer.Buffer item)
-               (buf/remaining item) 0)
-        diagnostic? (get-in ctx [:srv :opts :write-diagnostics?])
-        enqueued-ns (when diagnostic? (System/nanoTime))
+  (let [data? (instance? teensyp.buffer.Buffer item)
+        marker? (or (instance? DiagnosticStart item)
+                    (instance? DiagnosticEnd item))
+        size (if data? (buf/remaining item) 0)
+        timed? (and (:diagnostics? ctx)
+                    (or marker? (and data? @(:diagnostic-admitting ctx))))
+        enqueued-ns (when timed? (System/nanoTime))
         limit (get-in ctx [:srv :opts :write-buffer-size])
         cap (get-in ctx [:srv :opts :write-queue-size])]
     (loop []
@@ -208,24 +211,22 @@
             ;; its two control markers may exceed the data-entry cap by at
             ;; most two entries. They carry no write-byte credit.
             (when (and (not= item ::close)
-                       (not (instance? DiagnosticStart item))
-                       (not (instance? DiagnosticEnd item))
-                       (>= (if diagnostic?
+                       (not marker?)
+                       (>= (if (:diagnostics? ctx)
                              (- count (:marker-count old 0))
                              count)
                            cap))
               (throw (ex-write-queue-full)))
             (when (and (not= item ::close) (> (+ (:bytes old) size) limit))
               (throw (ex-write-queue-over-capacity)))
-            (let [entry (if diagnostic?
+            (let [entry (if timed?
                           [item (when-not (= item ::close) callback)
                            completion size enqueued-ns]
                           [item (when-not (= item ::close) callback)
                            completion size])
                   next (-> old
                            (update :entries conj entry)
-                           (cond-> (or (instance? DiagnosticStart item)
-                                       (instance? DiagnosticEnd item))
+                           (cond-> marker?
                              (update :marker-count (fnil inc 0)))
                            (update :bytes + size)
                            (cond-> (= item ::close) (assoc :closing? true)))]
@@ -242,7 +243,8 @@
 
 (defrecord FiberContext [srv socket info lock state outbox paused? pause-signal
                          eof? eof-notified? close-ex close-callbacks done reader-done
-                         diagnostic-owner diagnostic-active diagnostics?]
+                         diagnostic-owner diagnostic-active diagnostic-admitting
+                         diagnostics?]
   Socket
   (try-write [_ _] false)
   (queue-control [ctx event callback]
@@ -269,6 +271,7 @@
             (when (compare-and-set! diagnostic-owner nil marker)
               (try
                 (fiber-queue! ctx (DiagnosticStart. marker) nil nil)
+                (vreset! diagnostic-admitting true)
                 marker
                 (catch :default e
                   (compare-and-set! diagnostic-owner marker nil)
@@ -283,7 +286,9 @@
                         {:err ::inactive-write-diagnostic})))
       (try
         (fiber-queue! ctx (DiagnosticEnd. marker callback) nil nil)
+        (vreset! diagnostic-admitting false)
         (catch :default e
+          (vreset! diagnostic-admitting false)
           (vreset! (:cancelled? marker) true)
           (compare-and-set! diagnostic-owner marker nil)
           (throw e))))
@@ -567,7 +572,7 @@
                      :bytes 0 :closing? false :signal (promise)})
               (atom false) (atom (promise)) (atom false) (atom false)
               (atom nil) (atom {:retired? false :callbacks []})
-              (promise) (promise) (atom nil) (volatile! nil)
+              (promise) (promise) (atom nil) (volatile! nil) (volatile! false)
               (get-in srv [:opts :write-diagnostics?]))]
     (swap! (:conns srv) assoc ctx ctx)
     (if-let [pool (:handler-pool srv)]
