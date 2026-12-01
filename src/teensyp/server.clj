@@ -75,6 +75,39 @@
   "Additive outcome-aware write interface."
   (queue-write-completion [socket buffer completion]))
 
+(defprotocol DiagnosticSocket
+  "Opt-in ordered write timing markers."
+  (queue-diagnostic-start [socket])
+  (queue-diagnostic-end [socket marker callback]))
+
+(defrecord WriteDiagnostic [times cancelled?])
+(deftype DiagnosticStart [marker])
+(deftype DiagnosticEnd [marker callback])
+
+;; One fixed primitive array per sampled segment; only the writer fiber mutates
+;; it. Slots are start-marker wait, write count, bytes, write queue wait, first
+;; write queue wait, native write time, end-marker wait, and last write end.
+(def ^:private diag-start-wait 0)
+(def ^:private diag-count 1)
+(def ^:private diag-bytes 2)
+(def ^:private diag-queue-wait 3)
+(def ^:private diag-first-queue-wait 4)
+(def ^:private diag-native 5)
+(def ^:private diag-end-wait 6)
+(def ^:private diag-last-write-end 7)
+
+(defn begin-write-diagnostic!
+  "Queue a marker before a sampled response's writes. Returns an opaque token,
+  or nil when diagnostics are disabled or another segment is still being queued."
+  [socket]
+  (queue-diagnostic-start socket))
+
+(defn end-write-diagnostic!
+  "Queue an ordered marker after a sampled response's writes. The callback
+  receives one result map after the writer reaches the marker or fails."
+  [socket marker callback]
+  (queue-diagnostic-end socket marker callback))
+
 (defn write
   "Queue a Buffer. The optional callback runs after a successful full write."
   ([socket buffer] (write socket buffer nil))
@@ -159,6 +192,8 @@
 (defn- fiber-queue! [ctx item callback completion]
   (let [size (if (instance? teensyp.buffer.Buffer item)
                (buf/remaining item) 0)
+        diagnostic? (get-in ctx [:srv :opts :write-diagnostics?])
+        enqueued-ns (when diagnostic? (System/nanoTime))
         limit (get-in ctx [:srv :opts :write-buffer-size])
         cap (get-in ctx [:srv :opts :write-queue-size])]
     (loop []
@@ -169,14 +204,29 @@
             (do (fiber-on-close! ctx callback) nil)
             (throw (fiber-closed-ex ctx)))
           (do
-            (when (and (not= item ::close) (>= count cap))
+            ;; Only one diagnostic segment can be outstanding per socket, so
+            ;; its two control markers may exceed the data-entry cap by at
+            ;; most two entries. They carry no write-byte credit.
+            (when (and (not= item ::close)
+                       (not (instance? DiagnosticStart item))
+                       (not (instance? DiagnosticEnd item))
+                       (>= (if diagnostic?
+                             (- count (:marker-count old 0))
+                             count)
+                           cap))
               (throw (ex-write-queue-full)))
             (when (and (not= item ::close) (> (+ (:bytes old) size) limit))
               (throw (ex-write-queue-over-capacity)))
-            (let [next (-> old
-                           (update :entries conj [item
-                                                  (when-not (= item ::close) callback)
-                                                  completion size])
+            (let [entry (if diagnostic?
+                          [item (when-not (= item ::close) callback)
+                           completion size enqueued-ns]
+                          [item (when-not (= item ::close) callback)
+                           completion size])
+                  next (-> old
+                           (update :entries conj entry)
+                           (cond-> (or (instance? DiagnosticStart item)
+                                       (instance? DiagnosticEnd item))
+                             (update :marker-count (fnil inc 0)))
                            (update :bytes + size)
                            (cond-> (= item ::close) (assoc :closing? true)))]
               (if (compare-and-set! (:outbox ctx) old next)
@@ -191,7 +241,8 @@
                 (recur)))))))))
 
 (defrecord FiberContext [srv socket info lock state outbox paused? pause-signal
-                         eof? eof-notified? close-ex close-callbacks done reader-done]
+                         eof? eof-notified? close-ex close-callbacks done reader-done
+                         diagnostic-owner diagnostic-active diagnostics?]
   Socket
   (try-write [_ _] false)
   (queue-control [ctx event callback]
@@ -208,7 +259,35 @@
   (socket-lock [_] lock)
   CompletionSocket
   (queue-write-completion [ctx item completion]
-    (fiber-queue! ctx item nil completion)))
+    (fiber-queue! ctx item nil completion))
+  DiagnosticSocket
+  (queue-diagnostic-start [ctx]
+    (when diagnostics?
+      (with-lock lock
+        (when-not @diagnostic-owner
+          (let [marker (->WriteDiagnostic (long-array 8) (volatile! false))]
+            (when (compare-and-set! diagnostic-owner nil marker)
+              (try
+                (fiber-queue! ctx (DiagnosticStart. marker) nil nil)
+                marker
+                (catch :default e
+                  (compare-and-set! diagnostic-owner marker nil)
+                  (throw e)))))))))
+  (queue-diagnostic-end [ctx marker callback]
+    (when-not (and marker (fn? callback))
+      (throw (ex-info "Diagnostic marker and callback are required"
+                      {:err ::invalid-write-diagnostic})))
+    (with-lock lock
+      (when-not (identical? marker @diagnostic-owner)
+        (throw (ex-info "Diagnostic marker is not active"
+                        {:err ::inactive-write-diagnostic})))
+      (try
+        (fiber-queue! ctx (DiagnosticEnd. marker callback) nil nil)
+        (catch :default e
+          (vreset! (:cancelled? marker) true)
+          (compare-and-set! diagnostic-owner marker nil)
+          (throw e))))
+    nil))
 
 (defn- fiber-take! [ctx]
   (loop []
@@ -218,6 +297,9 @@
         (let [entry (peek (:entries old))
               next (-> old
                        (update :entries pop)
+                       (cond-> (or (instance? DiagnosticStart (first entry))
+                                   (instance? DiagnosticEnd (first entry)))
+                         (update :marker-count dec))
                        (assoc :signal (promise)))]
           (if (compare-and-set! (:outbox ctx) old next)
             entry
@@ -231,16 +313,40 @@
   ;; have cleared the queue first, hence the floor at zero.
   (swap! (:outbox ctx) update :bytes #(max 0 (- % n))))
 
+(defn- diagnostic-result [marker status scheduled-ns]
+  (let [^longs times (:times marker)]
+    {:status status
+     :start-marker-wait-ns (aget times diag-start-wait)
+     :write-count (aget times diag-count)
+     :bytes (aget times diag-bytes)
+     :write-queue-wait-ns (aget times diag-queue-wait)
+     :first-write-queue-wait-ns (aget times diag-first-queue-wait)
+     :native-write-ns (aget times diag-native)
+     :end-marker-wait-ns (aget times diag-end-wait)
+     :last-write-to-callback-ns
+     (when (pos? (aget times diag-last-write-end))
+       (- (System/nanoTime) (aget times diag-last-write-end)))
+     :callback-schedule-ns (- (System/nanoTime) scheduled-ns)}))
+
+(defn- submit-diagnostic! [srv marker callback status]
+  (let [scheduled-ns (System/nanoTime)]
+    (submit-callback srv #(callback (diagnostic-result marker status scheduled-ns)))))
+
 (defn- fiber-fail-pending! [ctx ex]
   (loop []
     (let [old @(:outbox ctx)
           next (assoc old :entries clojure.lang.PersistentQueue/EMPTY
-                          :bytes 0 :closing? true)]
+                          :bytes 0 :marker-count 0 :closing? true)]
       (if (compare-and-set! (:outbox ctx) old next)
         (do
-          (doseq [[_ _ completion _] (:entries old)]
+          (doseq [[item _ completion _] (:entries old)]
             (when completion
-              (deliver completion {:status :failed :exception ex})))
+              (deliver completion {:status :failed :exception ex}))
+            (when (instance? DiagnosticEnd item)
+              (compare-and-set! (:diagnostic-owner ctx)
+                                (.-marker ^DiagnosticEnd item) nil)
+              (submit-diagnostic! (:srv ctx) (.-marker ^DiagnosticEnd item)
+                                  (.-callback ^DiagnosticEnd item) :failed)))
           (deliver (:signal old) true))
         (recur)))))
 
@@ -358,19 +464,59 @@
         srv (:srv ctx)]
     (try
       (loop []
-        (let [[item callback completion size] (fiber-take! ctx)]
-          (if (= item ::close)
-            nil
+        (let [[item callback completion size enqueued-ns] (fiber-take! ctx)]
+          (cond
+            (= item ::close) nil
+
+            (instance? DiagnosticStart item)
+            (let [marker (.-marker ^DiagnosticStart item)
+                  ^longs times (:times marker)]
+              (aset times diag-start-wait (- (System/nanoTime) enqueued-ns))
+              (vreset! (:diagnostic-active ctx)
+                       (when-not @(:cancelled? marker) marker))
+              (recur))
+
+            (instance? DiagnosticEnd item)
+            (let [marker (.-marker ^DiagnosticEnd item)
+                  ^longs times (:times marker)]
+              (aset times diag-end-wait (- (System/nanoTime) enqueued-ns))
+              (vreset! (:diagnostic-active ctx) nil)
+              (compare-and-set! (:diagnostic-owner ctx) marker nil)
+              (submit-diagnostic! srv marker (.-callback ^DiagnosticEnd item)
+                                  :written)
+              (recur))
+
+            :else
             (do
               (try
                 (let [n (buf/remaining item)
                       off (buf/position item)
-                      ^bytes bytes (:arr item)]
+                      ^bytes bytes (:arr item)
+                      marker (when (:diagnostics? ctx)
+                               (let [m @(:diagnostic-active ctx)]
+                                 (when-not (and m @(:cancelled? m)) m)))
+                      ^longs times (when marker (:times marker))
+                      write-start-ns (when marker (System/nanoTime))]
                   ;; The caller owns this Buffer until settlement. Jolt's
                   ;; OutputStream accepts a byte-array slice, so avoid making
                   ;; a second full-size copy for every queued write.
                   (buf/set-position! item (+ off n))
-                  (.write output bytes (int off) (int n))
+                  (try
+                    (.write output bytes (int off) (int n))
+                    (finally
+                      (when marker
+                        (let [end-ns (System/nanoTime)
+                              queue-ns (- write-start-ns enqueued-ns)]
+                          (when (zero? (aget times diag-count))
+                            (aset times diag-first-queue-wait queue-ns))
+                          (aset times diag-count (inc (aget times diag-count)))
+                          (aset times diag-bytes (+ n (aget times diag-bytes)))
+                          (aset times diag-queue-wait
+                                (+ queue-ns (aget times diag-queue-wait)))
+                          (aset times diag-native
+                                (+ (- end-ns write-start-ns)
+                                   (aget times diag-native)))
+                          (aset times diag-last-write-end end-ns)))))
                   (when completion
                     (deliver completion {:status :written}))
                   (when callback (submit-callback srv callback))
@@ -421,7 +567,8 @@
                      :bytes 0 :closing? false :signal (promise)})
               (atom false) (atom (promise)) (atom false) (atom false)
               (atom nil) (atom {:retired? false :callbacks []})
-              (promise) (promise))]
+              (promise) (promise) (atom nil) (volatile! nil)
+              (get-in srv [:opts :write-diagnostics?]))]
     (swap! (:conns srv) assoc ctx ctx)
     (if-let [pool (:handler-pool srv)]
       (fib/spawn #(fiber-read-loop! ctx) {:pool pool})
@@ -499,6 +646,7 @@
   (let [{:keys [port handler read-buffer-size write-buffer-size write-queue-size
                 reuse-address? recv-buffer-size executor pool-size max-connections
                 handler-dispatch
+                write-diagnostics?
                 callback-executor callback-pool-size shutdown-executor?
                 shutdown-callback-executor? stop-timeout-ms error-logger]
          :or {read-buffer-size 8192 write-buffer-size 32768 write-queue-size 64
@@ -515,6 +663,9 @@
             ":max-connections must be positive")
     (assert (and (int? pool-size) (pos? pool-size))
             ":pool-size must be positive")
+    (when-not (or (nil? write-diagnostics?) (boolean? write-diagnostics?))
+      (throw (ex-info ":write-diagnostics? must be boolean"
+                      {:err ::invalid-write-diagnostics})))
     (when-not (#{:executor :fiber} handler-dispatch)
       (throw (ex-info "Unknown handler dispatch mode"
                       {:err ::invalid-handler-dispatch
@@ -553,6 +704,7 @@
                    :opts {:handler handler :read-buffer-size read-buffer-size
                           :write-buffer-size write-buffer-size
                           :write-queue-size write-queue-size
+                          :write-diagnostics? (boolean write-diagnostics?)
                           :error-logger error-logger}}
               stop-fn #(fiber-stop! srv)]
           (fib/spawn #(fiber-accept-loop! srv))

@@ -158,6 +158,97 @@
           (is (= 7 (buf/position payload)))
           (finally (client/close! conn) (tcp/stop-server server)))))))
 
+(deftest sampled-write-diagnostic-is-ordered-and-bounded
+  (let [first-result (promise)
+        second-result (promise)
+        server (tcp/run-server
+                 :port 0 :write-diagnostics? true
+                 :handler
+                 (fn
+                   ([socket]
+                    (tcp/write socket (buf/wrap (utf8 "prior")))
+                    (let [first-marker (tcp/begin-write-diagnostic! socket)]
+                      (tcp/write socket (buf/wrap (utf8 "sample")))
+                      (tcp/end-write-diagnostic! socket first-marker
+                                                 #(deliver first-result %)))
+                    (wait! first-result)
+                    (let [second-marker (tcp/begin-write-diagnostic! socket)]
+                      (tcp/write socket (buf/wrap (utf8 "next")))
+                      (tcp/end-write-diagnostic! socket second-marker
+                                                 #(deliver second-result %)))
+                    (tcp/close socket)
+                    nil)
+                   ([state _socket _buffer] state)
+                   ([_state _exception] nil)))
+        conn (client/connect "127.0.0.1" (:port server))]
+    (try
+      (is (= "priorsamplenext"
+             (loop [acc ""]
+               (if-let [chunk (client/receive-at-most! conn 15 {:timeout-ms 2000})]
+                 (recur (str acc (text chunk)))
+                 acc))))
+      (let [first (wait! first-result)
+            second (wait! second-result)]
+        (is (= [:written :written] [(:status first) (:status second)]))
+        (is (= [1 1] [(:write-count first) (:write-count second)]))
+        (is (= [6 4] [(:bytes first) (:bytes second)]))
+        (doseq [result [first second]
+                field [:start-marker-wait-ns :write-queue-wait-ns
+                       :first-write-queue-wait-ns :native-write-ns
+                       :end-marker-wait-ns :callback-schedule-ns
+                       :last-write-to-callback-ns]]
+          (is (<= 0 (get result field)))))
+      (finally (client/close! conn) (tcp/stop-server server)))))
+
+(deftest write-diagnostics-disabled-by-default
+  (let [accepted (promise)
+        server (tcp/run-server
+                 :port 0
+                 :handler (fn ([socket]
+                                (deliver accepted
+                                         (tcp/begin-write-diagnostic! socket))
+                                (tcp/close socket)
+                                nil)
+                              ([state _socket _buffer] state)
+                              ([_state _exception] nil)))
+        conn (client/connect "127.0.0.1" (:port server))]
+    (try
+      (is (nil? (wait! accepted)))
+      (finally (client/close! conn) (tcp/stop-server server)))))
+
+(deftest diagnostic-markers-bypass-data-cap-and-abort-on-close
+  (let [result (promise)
+        rejection (promise)
+        server (tcp/run-server
+                 :port 0 :write-diagnostics? true :write-queue-size 0
+                 :handler
+                 (fn
+                   ([socket]
+                    (let [marker (tcp/begin-write-diagnostic! socket)]
+                      (is (nil? (tcp/begin-write-diagnostic! socket)))
+                      (tcp/end-write-diagnostic! socket marker
+                                                 #(deliver result %)))
+                    ;; Wait for retirement of the first marker before starting
+                    ;; a second one; the callback is asynchronous.
+                    (wait! result)
+                    (let [marker (tcp/begin-write-diagnostic! socket)]
+                      (tcp/close socket)
+                      (deliver rejection
+                               (try (tcp/end-write-diagnostic!
+                                     socket marker (fn [_] nil))
+                                    nil
+                                    (catch :default e e))))
+                    nil)
+                   ([state _socket _buffer] state)
+                   ([_state _exception] nil)))
+        conn (client/connect "127.0.0.1" (:port server))]
+    (try
+      (is (= :written (:status (wait! result))))
+      (is (= 0 (:write-count (wait! result))))
+      (is (= :teensyp.server/socket-closed
+             (:err (ex-data (wait! rejection)))))
+      (finally (client/close! conn) (tcp/stop-server server)))))
+
 (deftest client-deadlines-and-idempotent-close
   (let [server (tcp/run-server :port 0 :handler echo-handler)
         conn (client/connect "127.0.0.1" (:port server))]
