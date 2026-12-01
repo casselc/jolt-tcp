@@ -160,8 +160,8 @@
   (let [host (.getHostAddress address)]
     {:host host :port port :family (if (and host (.contains host ":")) :ipv6 :ipv4)}))
 
-(defn- fiber-socket-info [socket]
-  {:local-address (fiber-endpoint (.getLocalAddress socket) (.getLocalPort socket))
+(defn- fiber-socket-info [srv socket]
+  {:local-address (:local-endpoint srv)
    :remote-address (fiber-endpoint (.getInetAddress socket) (.getPort socket))
    :fd nil})
 
@@ -246,7 +246,7 @@
 (defrecord FiberContext [srv socket info lock state outbox paused? pause-signal
                          eof? eof-notified? close-ex close-callbacks done reader-done
                          diagnostic-owner diagnostic-active diagnostic-admitting
-                         diagnostics?]
+                         diagnostics? id]
   Socket
   (try-write [_ _] false)
   (queue-control [ctx event callback]
@@ -564,20 +564,23 @@
           (fiber-handle! ctx #((get-in srv [:opts :handler]) @(:state ctx) @(:close-ex ctx)))
           (catch :default e (report-error srv e)))
         (fiber-retire-callbacks! ctx)
-        (swap! (:conns srv) dissoc ctx)
+        (swap! (:conns srv) dissoc (:id ctx))
         (deliver (:done ctx) true)))))
 
 (defn- fiber-new-context [srv socket]
-  (let [ctx (->FiberContext
-              srv socket (fiber-socket-info socket) (ReentrantLock.)
+  (let [id (vswap! (:connection-id srv) inc)
+        ctx (->FiberContext
+              srv socket (fiber-socket-info srv socket) (ReentrantLock.)
               (atom nil)
               (atom {:entries clojure.lang.PersistentQueue/EMPTY
                      :bytes 0 :closing? false :signal (promise)})
               (atom false) (atom (promise)) (atom false) (atom false)
               (atom nil) (atom {:retired? false :callbacks []})
               (promise) (promise) (atom nil) (volatile! nil) (volatile! false)
-              (get-in srv [:opts :write-diagnostics?]))]
-    (swap! (:conns srv) assoc ctx ctx)
+              (get-in srv [:opts :write-diagnostics?]) id)]
+    ;; Only the accept fiber assigns IDs. Registry operations need not hash
+    ;; the context and its server options.
+    (swap! (:conns srv) assoc id ctx)
     (if-let [pool (:handler-pool srv)]
       (fib/spawn #(fiber-read-loop! ctx) {:pool pool})
       (fib/spawn #(fiber-read-loop! ctx)))
@@ -615,12 +618,12 @@
       (fn []
         (try
           @(:accept-done srv)
-          (doseq [ctx (keys @(:conns srv))]
+          (doseq [ctx (vals @(:conns srv))]
             (try (fiber-queue! ctx ::close nil nil)
                  (catch :default _ nil)))
           (loop []
             (when (seq @(:conns srv))
-              (doseq [ctx (keys @(:conns srv))]
+              (doseq [ctx (vals @(:conns srv))]
                 @(:done ctx))
               (recur)))
           (loop []
@@ -642,7 +645,7 @@
                      {:err ::stop-timeout
                       :timeout-ms (:stop-timeout-ms srv)
                       :port (:port srv)})]
-      (doseq [ctx (keys @(:conns srv))]
+      (doseq [ctx (vals @(:conns srv))]
         (compare-and-set! (:close-ex ctx) nil e)
         (fiber-fail-pending! ctx e)
         (try (.close (:socket ctx)) (catch :default _ nil))
@@ -702,8 +705,9 @@
         (.setSoTimeout listener 250)
         (let [actual-port (.getLocalPort listener)
               srv {:listener listener :port actual-port
+                   :local-endpoint (fiber-endpoint (.getInetAddress listener) actual-port)
                    :max-connections max-connections
-                   :conns (atom {}) :running? (atom true)
+                   :conns (atom {}) :connection-id (volatile! 0) :running? (atom true)
                    :accept-done (promise) :stopped (promise)
                    :executor ex :handler-pool handler-pool
                    :callback-executor cb-ex

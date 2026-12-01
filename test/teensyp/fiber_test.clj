@@ -7,7 +7,7 @@
             [teensyp.server :as tcp]
             [teensyp.buffer-property-test]
             [teensyp.server-property-test])
-  (:import (java.net Socket)))
+  (:import (java.net InetSocketAddress Socket)))
 
 (defn- utf8 [s] (.getBytes ^String s "UTF-8"))
 (defn- text [b] (when b (String. ^bytes b "UTF-8")))
@@ -28,13 +28,22 @@
   ([_state _exception] nil))
 
 (deftest echo-half-close-and-endpoints
-  (let [server (tcp/run-server :port 0 :backlog 7 :handler echo-handler)
+  (let [accepted (promise)
+        handler (fn
+                  ([socket] (deliver accepted (tcp/socket-info socket)) nil)
+                  ([state socket b] (echo-handler state socket b))
+                  ([state exception] (echo-handler state exception)))
+        server (tcp/run-server :port 0 :backlog 7 :handler handler)
         conn (client/connect "127.0.0.1" (:port server)
                              {:connect-timeout-ms 2000})]
     (try
       (is (= :fiber (:engine server)))
       (is (= (:port server)
              (get-in (client/connection-info conn) [:remote-address :port])))
+      (is (= (:remote-address (client/connection-info conn))
+             (:local-address (wait! accepted))))
+      (is (= (:local-address (client/connection-info conn))
+             (:remote-address (wait! accepted))))
       (is (not (contains? (client/connection-info conn) :fd)))
       (client/send-all! conn (utf8 "ping") {:timeout-ms 2000})
       (is (= "ping" (text (client/receive-at-most! conn 4 {:timeout-ms 2000}))))
@@ -338,9 +347,7 @@
       (finally (client/close! conn) (tcp/stop-server server)))))
 
 (deftest native-reset-settles-accepted-writes
-  (let [accepted (promise)
-        go (promise)
-        outcomes (promise)
+  (let [outcomes (promise)
         server (tcp/run-server
                  :port 0
                  :write-buffer-size (* 8 1024 1024)
@@ -348,8 +355,6 @@
                  :handler
                  (fn
                    ([socket]
-                    (deliver accepted true)
-                    (wait! go)
                     (let [payload (byte-array (* 2 1024 1024))
                           a (tcp/write-completion socket (buf/wrap payload))
                           b (tcp/write-completion socket (buf/wrap payload))]
@@ -358,19 +363,21 @@
                     nil)
                    ([state _socket _buffer] state)
                    ([_state _exception] nil)))
-        raw (Socket. "127.0.0.1" (:port server))]
+        raw (doto (Socket.)
+              (.setReceiveBufferSize 4096)
+              (.connect (InetSocketAddress. "127.0.0.1" (:port server))))]
     (try
-      (is (true? (wait! accepted)))
-      (.setSoLinger raw true 0)
-      (.close raw)
-      (deliver go true)
-      (let [settled (mapv wait! (wait! outcomes))]
-        (is (= 2 (count settled)))
-        (is (every? #{:written :failed} (map :status settled)))
-        (is (some #{:failed} (map :status settled))))
+      ;; Let admission finish before resetting so both completions exist.
+      ;; The small receive window and lack of reads keep a write in flight.
+      (let [admitted (wait! outcomes)]
+        (.setSoLinger raw true 0)
+        (.close raw)
+        (let [settled (mapv wait! admitted)]
+          (is (= 2 (count settled)))
+          (is (every? #{:written :failed} (map :status settled)))
+          (is (some #{:failed} (map :status settled)))))
       (finally
         (try (.close raw) (catch :default _ nil))
-        (deliver go true)
         (tcp/stop-server server)))))
 
 (deftest stop-waits-for-borrowed-callbacks
