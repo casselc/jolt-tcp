@@ -28,13 +28,22 @@
   ([_state _exception] nil))
 
 (deftest echo-half-close-and-endpoints
-  (let [server (tcp/run-server :port 0 :backlog 7 :handler echo-handler)
+  (let [accepted (promise)
+        handler (fn
+                  ([socket] (deliver accepted (tcp/socket-info socket)) nil)
+                  ([state socket b] (echo-handler state socket b))
+                  ([state exception] (echo-handler state exception)))
+        server (tcp/run-server :port 0 :backlog 7 :handler handler)
         conn (client/connect "127.0.0.1" (:port server)
                              {:connect-timeout-ms 2000})]
     (try
       (is (= :fiber (:engine server)))
       (is (= (:port server)
              (get-in (client/connection-info conn) [:remote-address :port])))
+      (is (= (:remote-address (client/connection-info conn))
+             (:local-address (wait! accepted))))
+      (is (= (:local-address (client/connection-info conn))
+             (:remote-address (wait! accepted))))
       (is (not (contains? (client/connection-info conn) :fd)))
       (client/send-all! conn (utf8 "ping") {:timeout-ms 2000})
       (is (= "ping" (text (client/receive-at-most! conn 4 {:timeout-ms 2000}))))
