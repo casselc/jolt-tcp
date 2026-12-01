@@ -28,7 +28,7 @@
   ([_state _exception] nil))
 
 (deftest echo-half-close-and-endpoints
-  (let [server (tcp/run-server :port 0 :handler echo-handler)
+  (let [server (tcp/run-server :port 0 :backlog 7 :handler echo-handler)
         conn (client/connect "127.0.0.1" (:port server)
                              {:connect-timeout-ms 2000})]
     (try
@@ -45,6 +45,14 @@
       (finally
         (client/close! conn)
         (tcp/stop-server server)))))
+
+(deftest backlog-must-be-positive
+  (let [error (try
+                (tcp/run-server :port 0 :backlog 0 :handler echo-handler)
+                nil
+                (catch :default e e))]
+    (is (some? error))
+    (is (.contains (.getMessage error) ":backlog must be a positive int"))))
 
 (deftest write-completion-and-close-callbacks
   (let [written (promise)

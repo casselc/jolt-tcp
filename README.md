@@ -43,6 +43,7 @@ Important options:
 
 | Option | Default | Purpose |
 | --- | ---: | --- |
+| `:backlog` | 1024 | Requested listener accept backlog; the operating system may cap it |
 | `:read-buffer-size` | 8192 | Maximum unconsumed read buffer, plus one byte to identify an overlong item |
 | `:write-buffer-size` | 32768 | Maximum bytes admitted to a connection's write queue |
 | `:write-queue-size` | 64 | Maximum queued write entries |

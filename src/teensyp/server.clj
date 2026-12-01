@@ -190,49 +190,51 @@
           (recur))))))
 
 (defn- fiber-queue! [ctx item callback completion]
-  (let [data? (instance? teensyp.buffer.Buffer item)
-        marker? (or (instance? DiagnosticStart item)
-                    (instance? DiagnosticEnd item))
+  (let [close? (identical? item ::close)
+        diagnostics? (:diagnostics? ctx)
+        data? (instance? teensyp.buffer.Buffer item)
+        marker? (and diagnostics?
+                     (or (instance? DiagnosticStart item)
+                         (instance? DiagnosticEnd item)))
         size (if data? (buf/remaining item) 0)
-        timed? (and (:diagnostics? ctx)
+        timed? (and diagnostics?
                     (or marker? (and data? @(:diagnostic-admitting ctx))))
         enqueued-ns (when timed? (System/nanoTime))
-        limit (get-in ctx [:srv :opts :write-buffer-size])
-        cap (get-in ctx [:srv :opts :write-queue-size])]
+        opts (:opts (:srv ctx))
+        limit (:write-buffer-size opts)
+        cap (:write-queue-size opts)
+        entry (if timed?
+                [item (when-not close? callback) completion size enqueued-ns]
+                [item (when-not close? callback) completion size])]
     (loop []
       (let [old @(:outbox ctx)
             count (count (:entries old))]
         (if (:closing? old)
-          (if (= item ::close)
+          (if close?
             (do (fiber-on-close! ctx callback) nil)
             (throw (fiber-closed-ex ctx)))
           (do
             ;; Only one diagnostic segment can be outstanding per socket, so
             ;; its two control markers may exceed the data-entry cap by at
             ;; most two entries. They carry no write-byte credit.
-            (when (and (not= item ::close)
+            (when (and (not close?)
                        (not marker?)
-                       (>= (if (:diagnostics? ctx)
+                       (>= (if diagnostics?
                              (- count (:marker-count old 0))
                              count)
                            cap))
               (throw (ex-write-queue-full)))
-            (when (and (not= item ::close) (> (+ (:bytes old) size) limit))
+            (when (and (not close?) (> (+ (:bytes old) size) limit))
               (throw (ex-write-queue-over-capacity)))
-            (let [entry (if timed?
-                          [item (when-not (= item ::close) callback)
-                           completion size enqueued-ns]
-                          [item (when-not (= item ::close) callback)
-                           completion size])
-                  next (-> old
-                           (update :entries conj entry)
+            (let [next (-> old
+                           (assoc :entries (conj (:entries old) entry)
+                                  :bytes (+ (:bytes old) size))
                            (cond-> marker?
                              (update :marker-count (fnil inc 0)))
-                           (update :bytes + size)
-                           (cond-> (= item ::close) (assoc :closing? true)))]
+                           (cond-> close? (assoc :closing? true)))]
               (if (compare-and-set! (:outbox ctx) old next)
                 (do
-                  (if (= item ::close)
+                  (if close?
                     (fiber-on-close! ctx callback)
                     ;; Store the successful write callback in the entry after
                     ;; admission, before waking the writer.
@@ -302,8 +304,9 @@
         (let [entry (peek (:entries old))
               next (-> old
                        (update :entries pop)
-                       (cond-> (or (instance? DiagnosticStart (first entry))
-                                   (instance? DiagnosticEnd (first entry)))
+                       (cond-> (and (:diagnostics? ctx)
+                                    (or (instance? DiagnosticStart (first entry))
+                                        (instance? DiagnosticEnd (first entry))))
                          (update :marker-count dec))
                        (assoc :signal (promise)))]
           (if (compare-and-set! (:outbox ctx) old next)
@@ -471,9 +474,9 @@
       (loop []
         (let [[item callback completion size enqueued-ns] (fiber-take! ctx)]
           (cond
-            (= item ::close) nil
+            (identical? item ::close) nil
 
-            (instance? DiagnosticStart item)
+            (and (:diagnostics? ctx) (instance? DiagnosticStart item))
             (let [marker (.-marker ^DiagnosticStart item)
                   ^longs times (:times marker)]
               (aset times diag-start-wait (- (System/nanoTime) enqueued-ns))
@@ -481,7 +484,7 @@
                        (when-not @(:cancelled? marker) marker))
               (recur))
 
-            (instance? DiagnosticEnd item)
+            (and (:diagnostics? ctx) (instance? DiagnosticEnd item))
             (let [marker (.-marker ^DiagnosticEnd item)
                   ^longs times (:times marker)]
               (aset times diag-end-wait (- (System/nanoTime) enqueued-ns))
@@ -648,18 +651,20 @@
   nil)
 
 (defn- run-fiber-server [opts]
-  (let [{:keys [port handler read-buffer-size write-buffer-size write-queue-size
+  (let [{:keys [port handler backlog read-buffer-size write-buffer-size write-queue-size
                 reuse-address? recv-buffer-size executor pool-size max-connections
                 handler-dispatch
                 write-diagnostics?
                 callback-executor callback-pool-size shutdown-executor?
                 shutdown-callback-executor? stop-timeout-ms error-logger]
-         :or {read-buffer-size 8192 write-buffer-size 32768 write-queue-size 64
+         :or {backlog 1024 read-buffer-size 8192 write-buffer-size 32768 write-queue-size 64
               pool-size 4 callback-pool-size 2 max-connections 1024
               handler-dispatch :executor
               stop-timeout-ms 5000 error-logger default-error-logger}} opts]
     (assert (int? port) ":port is required and must be an int")
     (assert (fn? handler) ":handler is required")
+    (assert (and (int? backlog) (pos? backlog))
+            ":backlog must be a positive int")
     (assert (and (int? read-buffer-size) (pos? read-buffer-size))
             ":read-buffer-size must be positive")
     (assert (and (int? write-buffer-size) (pos? write-buffer-size))
@@ -693,7 +698,7 @@
                           {:err ::shared-handler-callback-executor})))
         (.setReuseAddress listener (boolean reuse-address?))
         (when recv-buffer-size (.setReceiveBufferSize listener (int recv-buffer-size)))
-        (.bind listener (InetSocketAddress. "127.0.0.1" (int port)))
+        (.bind listener (InetSocketAddress. "127.0.0.1" (int port)) (int backlog))
         (.setSoTimeout listener 250)
         (let [actual-port (.getLocalPort listener)
               srv {:listener listener :port actual-port
