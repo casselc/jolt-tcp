@@ -10,7 +10,7 @@
  :aliases {:test {:extra-paths ["test"]
                   :extra-deps {io.github.chucklehead-dev/jolt-hegel
                                {:git/url "https://github.com/chucklehead-dev/jolt-hegel.git"
-                                :git/sha "14cc9e6a0497ddced375a1135d7685111462375f"}}
+                                :git/sha "21f20a3b534aa1ab0d1eb39a481ced00fef2e948"}}
                   :main-opts ["-m" "teensyp.fiber-test"]}}
 
  :tasks {test "jolt -M:test"}}

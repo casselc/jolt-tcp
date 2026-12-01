@@ -3,8 +3,8 @@
   native generation/shrinking engine).
 
   teensyp.buffer is a hand-rolled java.nio.ByteBuffer replacement: mutable
-  position/limit volatiles, in-place compact, a shared-array duplicate used as
-  the server's read-view, and byte/array/line scanning. That is index arithmetic,
+  position/limit volatiles, in-place compact, shared-array duplicates, and
+  byte/array/line scanning. That is index arithmetic,
   which is exactly where hand-picked examples pass and off-by-ones survive — so
   these encode the contract from each function's docstring and let the engine
   choose the bytes and the boundaries.
@@ -261,8 +261,8 @@
               "dest received exactly those bytes"))))
 
 ;; --- 10. duplicate is an independent cursor over a shared array ------------
-;; This is the read-view contract: the server hands the handler a duplicate and
-;; relies on the handler's position changes not disturbing the read buffer.
+;; A duplicate shares data but owns its cursor. The server currently uses a
+;; fresh wrapper per handler call; other Buffer callers can retain duplicates.
 (deftest duplicate-is-independent-cursor
   (with (assoc opts :name "buffer/duplicate")
         [{:keys [lim pos] :as region} (region-gen 64)
@@ -276,11 +276,11 @@
           (is (= pos (buf/position b)) "original position unaffected"))))
 
 ;; --- stateful model --------------------------------------------------------
-;; The pure properties above test one call at a time. The server's read path is a
-;; *sequence*: put-bytes! from recv, a handler consuming part of the view, then
-;; compact, repeatedly (server.clj handle-read / handle-pending-read). This runs
-;; generated operation sequences against a model that tracks the bytes, position
-;; and limit independently.
+;; The pure properties above test one call at a time. Buffer callers can write,
+;; consume, and compact repeatedly. This runs generated operation sequences
+;; against a model that tracks the bytes, position, and limit independently.
+;; Hegel swarms rule subsets, so require valid cases that actually exercise the
+;; three data-moving operations.
 ;;
 ;; The Buffer is constructed inside the property body, so each generated case
 ;; gets a fresh one.
@@ -295,7 +295,11 @@
        (= cap (buf/capacity sut))))
 
 (deftest buffer-stateful-model
-  (with (assoc opts :test-cases 150 :name "buffer/stateful")
+  (with (assoc opts :test-cases 150 :name "buffer/stateful"
+               :stateful-coverage
+               {:rules {:put-bytes {:min-applied-cases 1}
+                        :get-bytes {:min-applied-cases 1}
+                        :compact {:min-applied-cases 1}}})
         [cap (g/integer 8 64)]
         (let [sut (buf/buffer cap)]
           (hs/run!
