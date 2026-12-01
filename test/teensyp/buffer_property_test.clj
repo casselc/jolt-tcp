@@ -214,6 +214,20 @@
   (let [b (buf/str->buffer "a\r\n\r\nb\r\n" "UTF-8")]
     (is (= ["a" "" "b"] (repeatedly 3 #(buf/read-line b "UTF-8"))))))
 
+(deftest line-decoding-uses-the-buffer-slice
+  (let [strict (doto (buf/str->buffer "skip|hé\r\n\r\nbad\n" "UTF-8")
+                 (buf/set-position! 5))
+        permissive (doto (buf/str->buffer "skip|hé\n" "UTF-8")
+                     (buf/set-position! 5))]
+    (with-redefs [buf/get-bytes!
+                  (fn [& _] (throw (ex-info "line decoder copied bytes" {})))]
+      (is (= "hé" (buf/read-line-strict strict "UTF-8")))
+      (is (= "" (buf/read-line-strict strict "UTF-8")))
+      (is (= ::buf/bare-lf (buf/read-line-strict strict "UTF-8")))
+      (is (zero? (buf/remaining strict)))
+      (is (= "hé" (buf/read-line permissive "UTF-8")))
+      (is (zero? (buf/remaining permissive))))))
+
 ;; --- 9. copy conservation --------------------------------------------------
 (deftest copy-conserves-bytes
   (with (assoc opts :name "buffer/copy")

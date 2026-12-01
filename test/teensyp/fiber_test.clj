@@ -79,6 +79,30 @@
         (client/close! conn)
         (tcp/stop-server server)))))
 
+(deftest write-uses-the-buffer-slice
+  (let [payload (doto (buf/wrap (utf8 "xxsliceYY"))
+                  (buf/set-position! 2)
+                  (buf/set-limit! 7))
+        outcome (promise)]
+    (with-redefs [buf/get-bytes!
+                  (fn [& _] (throw (ex-info "writer copied bytes" {})))]
+      (let [server (tcp/run-server
+                     :port 0
+                     :handler (fn
+                                ([socket]
+                                 (deliver outcome (tcp/write-completion socket payload))
+                                 (tcp/close socket)
+                                 nil)
+                                ([state _socket _buffer] state)
+                                ([_state _exception] nil)))
+            conn (client/connect "127.0.0.1" (:port server))]
+        (try
+          (is (= "slice" (text (client/receive-at-most! conn 5
+                                                         {:timeout-ms 2000}))))
+          (is (= :written (:status (wait! (wait! outcome)))))
+          (is (= 7 (buf/position payload)))
+          (finally (client/close! conn) (tcp/stop-server server)))))))
+
 (deftest client-deadlines-and-idempotent-close
   (let [server (tcp/run-server :port 0 :handler echo-handler)
         conn (client/connect "127.0.0.1" (:port server))]
